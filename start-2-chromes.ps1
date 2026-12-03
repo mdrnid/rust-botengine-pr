@@ -1,4 +1,10 @@
-# Start 2 Chrome browser instances side-by-side (Left & Right)
+# Start 2 Chrome browser instances side-by-side (Left & Right) fitted to screen WorkingArea
+Add-Type -AssemblyName System.Windows.Forms
+$wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+$w0 = [int][math]::Floor($wa.Width / 2)
+$w1 = $wa.Width - $w0
+$h = $wa.Height
+
 $chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
 if (!(Test-Path $chrome)) {
     $chrome = "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe"
@@ -8,12 +14,12 @@ if (!(Test-Path $chrome)) {
 }
 
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "   Starting 2 Chrome Instances (Side-by-Side: Left/Right)  " -ForegroundColor Cyan
+Write-Host "   Starting 2 Chrome Instances (Side-by-Side: $($wa.Width)x$($wa.Height))" -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 
 $workers = @(
-    @{ Id = 1; Port = 9222; Profile = "$HOME\.browser-automation-profile";   X = 0;   Y = 0; W = 765; H = 820 },
-    @{ Id = 2; Port = 9223; Profile = "$HOME\.browser-automation-profile-2"; X = 770; Y = 0; W = 765; H = 820 }
+    @{ Id = 1; Port = 9222; Profile = "$HOME\.browser-automation-profile";   X = $wa.X;         Y = $wa.Y; W = $w0; H = $h },
+    @{ Id = 2; Port = 9223; Profile = "$HOME\.browser-automation-profile-2"; X = $wa.X + $w0;   Y = $wa.Y; W = $w1; H = $h }
 )
 
 foreach ($w in $workers) {

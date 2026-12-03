@@ -141,9 +141,20 @@ cargo run --release -- auto-follow --fast --min-delay 1 --max 30
 # 3. Mode Stealth Normal (1 worker, default delay aman: 8-25 detik acak + human behavior)
 cargo run --release -- auto-follow
 
-# 4. Mode 4 worker paralel
+# 4. Mode Multi-Batch Rotation (Otomatis rotasi batch akun & auto buka-tutup browser hemat RAM)
+# Default: 4 batch, 2 worker per batch, 50 task per worker
+cargo run --release -- batch-follow --workers-per-batch 2 --batches 4 --tasks 50
+
+# Custom Batch: Jalankan batch tertentu saja (misal hanya Batch 2 dan 3, atau Batch 2, 3, dan 4)
+cargo run --release -- batch-follow --workers-per-batch 2 --batches 4 --tasks 50 --active-batches "2,3"
+cargo run --release -- batch-follow --workers-per-batch 2 --batches 4 --tasks 50 --active-batches "2,3,4"
+
+# 5. Mode 4 worker paralel langsung
 cargo run --release -- auto-follow --workers 4
 ```
+
+> **Filter Khusus Follow (Anti-Like & Anti-Comment):**
+> Engine secara otomatis **hanya** mengambil task **"Follow on Instagram"**. Task **"Like on Instagram"** dan **"Comment on Instagram"** otomatis dideteksi, ditutup kembali ke feed (`<button data-go="feed">`), dan dilewati secara aman.
 
 #### Menjalankan 4 Browser Chrome Otomatis (Grid 2x2):
 

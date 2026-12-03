@@ -51,7 +51,29 @@ impl Browser {
         let cdp = CdpClient::connect(ws).await?;
         cdp.command("Page.enable", serde_json::json!({})).await?;
         cdp.command("Runtime.enable", serde_json::json!({})).await?;
-        stealth::inject_stealth(&cdp).await?;
+
+        let port_opt = endpoint
+            .trim_end_matches('/')
+            .rsplit(':')
+            .next()
+            .and_then(|s| s.parse::<u16>().ok());
+        if let Some(port) = port_opt {
+            let base = crate::server::batch_base_port();
+            let wid = if port >= base {
+                (port - base) as usize + 1
+            } else {
+                1
+            };
+            let replacements = crate::server::load_replacements().await;
+            let batch_id = crate::server::batch_id_for_worker(wid, &replacements);
+            if let Ok(env) = crate::machine_profile::resolve_worker_environment(wid, batch_id) {
+                stealth::inject_stealth_with_machine(&cdp, &env.machine).await?;
+            } else {
+                stealth::inject_stealth(&cdp).await?;
+            }
+        } else {
+            stealth::inject_stealth(&cdp).await?;
+        }
         Ok(Self { cdp })
     }
 
@@ -117,7 +139,15 @@ impl Browser {
         let (base, _) = Self::fetch_targets(endpoint).await?;
         let new_tab_url = format!("{}/json/new?{}", base.trim_end_matches('/'), default_url);
         let _ = reqwest::Client::new().put(&new_tab_url).send().await;
-        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        // Beri waktu browser memuat URL (polling retry hingga 10 detik)
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            if let Ok(browser) = Self::connect(endpoint, Some(target_filter)).await {
+                return Ok(browser);
+            }
+        }
 
         Self::connect(endpoint, Some(target_filter)).await
     }

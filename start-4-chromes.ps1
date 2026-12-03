@@ -1,4 +1,11 @@
-# Start 4 Chrome browser instances for parallel multi-worker automation
+# Start 4 Chrome browser instances for parallel multi-worker automation (2x2 Grid fitted to WorkingArea)
+Add-Type -AssemblyName System.Windows.Forms
+$wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+$w0 = [int][math]::Floor($wa.Width / 2)
+$w1 = $wa.Width - $w0
+$h0 = [int][math]::Floor($wa.Height / 2)
+$h1 = $wa.Height - $h0
+
 $chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
 if (!(Test-Path $chrome)) {
     $chrome = "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe"
@@ -8,14 +15,14 @@ if (!(Test-Path $chrome)) {
 }
 
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "   Starting 4 Chrome Instances (Tiled 2x2 Grid)           " -ForegroundColor Cyan
+Write-Host "   Starting 4 Chrome Instances (2x2 Grid: $($wa.Width)x$($wa.Height))" -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 
 $workers = @(
-    @{ Id = 1; Port = 9222; X = 0;   Y = 0;   W = 955; H = 505 },
-    @{ Id = 2; Port = 9223; X = 960; Y = 0;   W = 955; H = 505 },
-    @{ Id = 3; Port = 9224; X = 0;   Y = 515; W = 955; H = 505 },
-    @{ Id = 4; Port = 9225; X = 960; Y = 515; W = 955; H = 505 }
+    @{ Id = 1; Port = 9222; X = $wa.X;       Y = $wa.Y;       W = $w0; H = $h0 },
+    @{ Id = 2; Port = 9223; X = $wa.X + $w0; Y = $wa.Y;       W = $w1; H = $h0 },
+    @{ Id = 3; Port = 9224; X = $wa.X;       Y = $wa.Y + $h0; W = $w0; H = $h1 },
+    @{ Id = 4; Port = 9225; X = $wa.X + $w0; Y = $wa.Y + $h0; W = $w1; H = $h1 }
 )
 
 foreach ($w in $workers) {

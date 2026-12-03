@@ -4,8 +4,11 @@ mod cdp;
 mod input;
 mod inspector;
 mod logger;
+mod machine_profile;
+mod server;
 mod social_task;
 mod stealth;
+mod tui;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -138,6 +141,14 @@ enum Command {
         /// Fast mode: disable random jitter, profile scrolling, deliberate pauses, and cooldowns
         #[arg(short, long, default_value_t = false)]
         fast: bool,
+
+        /// Run without raising browser windows to front (stay in background)
+        #[arg(long, default_value_t = false)]
+        background: bool,
+
+        /// Print full scrolling logs instead of live compact table
+        #[arg(long, default_value_t = false)]
+        full_log: bool,
     },
 
     /// Run multi-batch rotation system (default: 4 batches, 2 workers per batch, 50 tasks each)
@@ -177,6 +188,33 @@ enum Command {
         /// Keep browsers open in background instead of closing inactive batches
         #[arg(long, default_value_t = false)]
         keep_open: bool,
+
+        /// Show worker windows in front of screen (default: launch in backmost window so it doesn't disturb you)
+        #[arg(long, default_value_t = false)]
+        foreground: bool,
+
+        /// Replace a problematic worker inside a batch (e.g. "3=9", "3=off", "3=9,5=off", or "reset")
+        #[arg(long)]
+        replace_worker: Option<String>,
+
+        /// Optional JSON file configuring per-batch / per-worker proxies and machine groups (default: logs/batch_proxies.json)
+        #[arg(long)]
+        proxy_config: Option<String>,
+
+        /// Print full scrolling logs instead of live compact table
+        #[arg(long, default_value_t = false)]
+        full_log: bool,
+    },
+
+    /// Start lightweight all-Rust web monitoring server (accessible on local network / WiFi)
+    Web {
+        /// Host to bind to (default: 0.0.0.0 for LAN/WiFi access)
+        #[arg(long, default_value = "0.0.0.0")]
+        bind: String,
+
+        /// Port to listen on (default: 8888)
+        #[arg(short, long, default_value_t = 8888)]
+        port: u16,
     },
 }
 
@@ -193,6 +231,8 @@ async fn main() -> Result<()> {
         max,
         session_limit,
         fast,
+        background,
+        full_log,
     } = cli.command {
         // In fast mode, default to optimal 3-6s delay with jitter to prevent velocity flags
         if fast && min_delay == 8 && max_delay == 25 {
@@ -254,8 +294,9 @@ async fn main() -> Result<()> {
 
         let sl = if fast || session_limit == 0 { None } else { Some(session_limit) };
 
+        server::set_engine_running(true);
         println!("Menjalankan {} worker pada endpoint: {:?}", endpoint_list.len(), endpoint_list);
-        return social_task::run_multi_workers(endpoint_list, min_delay, max_delay, max, sl, fast).await;
+        return social_task::run_multi_workers(endpoint_list, min_delay, max_delay, max, sl, fast, background, full_log).await;
     }
 
     if let Command::BatchFollow {
@@ -268,7 +309,19 @@ async fn main() -> Result<()> {
         min_break_jitter,
         max_break_jitter,
         keep_open,
+        foreground,
+        replace_worker,
+        proxy_config,
+        full_log,
     } = cli.command {
+        server::set_engine_running(true);
+        server::set_batch_topology(batches, workers_per_batch, base_port);
+        if let Some(ref cfg_path) = proxy_config {
+            machine_profile::set_proxy_config_path(cfg_path);
+        }
+        if let Some(ref spec) = replace_worker {
+            server::apply_cli_replacements(spec).await?;
+        }
         return batch_orchestrator::run_batch_system(
             base_port,
             batches,
@@ -279,7 +332,13 @@ async fn main() -> Result<()> {
             min_break_jitter,
             max_break_jitter,
             !keep_open,
+            !foreground,
+            full_log,
         ).await;
+    }
+
+    if let Command::Web { bind, port } = cli.command {
+        return server::run_server(bind, port).await;
     }
 
     let browser = browser::Browser::connect(&cli.endpoint, cli.target.as_deref()).await?;
@@ -366,6 +425,7 @@ async fn main() -> Result<()> {
         }
         Command::AutoFollow { .. } => unreachable!(),
         Command::BatchFollow { .. } => unreachable!(),
+        Command::Web { .. } => unreachable!(),
     }
 
     Ok(())

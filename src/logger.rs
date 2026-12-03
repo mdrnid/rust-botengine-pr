@@ -38,7 +38,7 @@ impl TaskLogger {
             .append(true)
             .open(&log_path)?;
 
-        println!("[Worker #{worker_id}] Log file: {}", log_path.display());
+        crate::tui::worker_log(worker_id, format!("Log file: {}", log_path.display()));
 
         Ok(Self {
             writer: BufWriter::new(file),

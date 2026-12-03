@@ -1,8 +1,14 @@
-# Start 8 Chrome browser instances organized into 4 Batches (2 Workers per Batch)
+# Start 8 Chrome browser instances organized into 4 Batches (2 Workers per Batch), fitted to screen WorkingArea
 param(
     [ValidateSet("1", "2", "3", "4", "All")]
     [string]$Batch = "All"
 )
+
+Add-Type -AssemblyName System.Windows.Forms
+$wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+$w0 = [int][math]::Floor($wa.Width / 2)
+$w1 = $wa.Width - $w0
+$h = $wa.Height
 
 $chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
 if (!(Test-Path $chrome)) {
@@ -13,25 +19,25 @@ if (!(Test-Path $chrome)) {
 }
 
 Write-Host "================================================================================" -ForegroundColor Cyan
-Write-Host "   PR.SOCIAL 8-WORKER CHROME LAUNCHER (4 BATCHES)                               " -ForegroundColor Yellow
+Write-Host "   PR.SOCIAL 8-WORKER CHROME LAUNCHER (4 BATCHES - $($wa.Width)x$($wa.Height))" -ForegroundColor Yellow
 Write-Host "================================================================================" -ForegroundColor Cyan
 
 $workers = @(
     # Batch 1 (Workers 1 & 2)
-    @{ Id = 1; Batch = 1; Port = 9222; Profile = "$HOME\.browser-automation-profile";   X = 0;   Y = 0; W = 765; H = 820 },
-    @{ Id = 2; Batch = 1; Port = 9223; Profile = "$HOME\.browser-automation-profile-2"; X = 770; Y = 0; W = 765; H = 820 },
+    @{ Id = 1; Batch = 1; Port = 9222; Profile = "$HOME\.browser-automation-profile";   X = $wa.X;       Y = $wa.Y; W = $w0; H = $h },
+    @{ Id = 2; Batch = 1; Port = 9223; Profile = "$HOME\.browser-automation-profile-2"; X = $wa.X + $w0; Y = $wa.Y; W = $w1; H = $h },
 
     # Batch 2 (Workers 3 & 4)
-    @{ Id = 3; Batch = 2; Port = 9224; Profile = "$HOME\.browser-automation-profile-3"; X = 0;   Y = 0; W = 765; H = 820 },
-    @{ Id = 4; Batch = 2; Port = 9225; Profile = "$HOME\.browser-automation-profile-4"; X = 770; Y = 0; W = 765; H = 820 },
+    @{ Id = 3; Batch = 2; Port = 9224; Profile = "$HOME\.browser-automation-profile-3"; X = $wa.X;       Y = $wa.Y; W = $w0; H = $h },
+    @{ Id = 4; Batch = 2; Port = 9225; Profile = "$HOME\.browser-automation-profile-4"; X = $wa.X + $w0; Y = $wa.Y; W = $w1; H = $h },
 
     # Batch 3 (Workers 5 & 6)
-    @{ Id = 5; Batch = 3; Port = 9226; Profile = "$HOME\.browser-automation-profile-5"; X = 0;   Y = 0; W = 765; H = 820 },
-    @{ Id = 6; Batch = 3; Port = 9227; Profile = "$HOME\.browser-automation-profile-6"; X = 770; Y = 0; W = 765; H = 820 },
+    @{ Id = 5; Batch = 3; Port = 9226; Profile = "$HOME\.browser-automation-profile-5"; X = $wa.X;       Y = $wa.Y; W = $w0; H = $h },
+    @{ Id = 6; Batch = 3; Port = 9227; Profile = "$HOME\.browser-automation-profile-6"; X = $wa.X + $w0; Y = $wa.Y; W = $w1; H = $h },
 
     # Batch 4 (Workers 7 & 8)
-    @{ Id = 7; Batch = 4; Port = 9228; Profile = "$HOME\.browser-automation-profile-7"; X = 0;   Y = 0; W = 765; H = 820 },
-    @{ Id = 8; Batch = 4; Port = 9229; Profile = "$HOME\.browser-automation-profile-8"; X = 770; Y = 0; W = 765; H = 820 }
+    @{ Id = 7; Batch = 4; Port = 9228; Profile = "$HOME\.browser-automation-profile-7"; X = $wa.X;       Y = $wa.Y; W = $w0; H = $h },
+    @{ Id = 8; Batch = 4; Port = 9229; Profile = "$HOME\.browser-automation-profile-8"; X = $wa.X + $w0; Y = $wa.Y; W = $w1; H = $h }
 )
 
 $targetWorkers = if ($Batch -eq "All") {

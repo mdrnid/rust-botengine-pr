@@ -1,0 +1,32 @@
+{
+  "default": "direct",
+  "batches": {
+    "1": {
+      "proxy": "direct",
+      "timezone": "Asia/Jakarta",
+      "locale": "id-ID",
+      "machine_group": 1
+    },
+    "2": {
+      "proxy": "direct",
+      "timezone": "Asia/Jakarta",
+      "locale": "id-ID",
+      "machine_group": 1
+    },
+    "5": {
+      "proxy": "http://username:password@123.45.67.89:8080",
+      "timezone": "Asia/Jakarta",
+      "locale": "id-ID",
+      "machine_group": 2
+    },
+    "6": {
+      "proxy": "socks5://username:password@98.76.54.32:1080",
+      "timezone": "Asia/Singapore",
+      "locale": "en-US",
+      "machine_group": 3
+    }
+  },
+  "workers": {
+    "15": "http://127.0.0.1:10808"
+  }
+}

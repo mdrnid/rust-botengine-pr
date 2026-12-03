@@ -76,6 +76,7 @@ pub async fn type_text(browser: &Browser, text: &str) -> Result<()> {
 }
 
 /// Cubic Bézier interpolation: B(t) = (1-t)³P0 + 3(1-t)²tP1 + 3(1-t)t²P2 + t³P3
+#[allow(dead_code)]
 fn bezier(t: f64, p0: f64, p1: f64, p2: f64, p3: f64) -> f64 {
     let u = 1.0 - t;
     u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3
@@ -83,6 +84,7 @@ fn bezier(t: f64, p0: f64, p1: f64, p2: f64, p3: f64) -> f64 {
 
 /// Move mouse along a human-like Bézier curve to the target position.
 /// Starts from a random nearby position to simulate natural hand movement.
+#[allow(dead_code)]
 pub async fn human_move_to(browser: &Browser, target_x: f64, target_y: f64) -> Result<()> {
     // Generate all random values upfront (ThreadRng is !Send, can't hold across .await)
     let offset_range = 180.0_f64;
@@ -121,6 +123,7 @@ pub async fn human_move_to(browser: &Browser, target_x: f64, target_y: f64) -> R
 
 /// Click with human-like mouse movement to a random point within the bounding rect.
 /// Simulates natural targeting: cursor approaches via Bézier curve, hovers briefly, then clicks.
+#[allow(dead_code)]
 pub async fn human_click(browser: &Browser, rect_x: f64, rect_y: f64, rect_w: f64, rect_h: f64) -> Result<()> {
     // Target a random point within the element (not dead center)
     let margin_x = (rect_w * 0.15).max(2.0);
@@ -176,10 +179,48 @@ pub async fn human_scroll(browser: &Browser, total_delta_y: f64) -> Result<()> {
 /// Fast hardware CDP click with small random offset and brief hover.
 /// Takes only ~120-180ms. Produces genuine isTrusted: true hardware mouse events.
 pub async fn fast_cdp_click(browser: &Browser, rect_x: f64, rect_y: f64, rect_w: f64, rect_h: f64) -> Result<()> {
-    let margin_x = (rect_w * 0.2).max(2.0);
-    let margin_y = (rect_h * 0.2).max(2.0);
-    let click_x = rand::rng().random_range((rect_x + margin_x)..=(rect_x + rect_w - margin_x));
-    let click_y = rand::rng().random_range((rect_y + margin_y)..=(rect_y + rect_h - margin_y));
+    if !rect_x.is_finite() || !rect_y.is_finite() || !rect_w.is_finite() || !rect_h.is_finite() || rect_w <= 0.0 || rect_h <= 0.0 {
+        anyhow::bail!("Invalid element rect for fast_cdp_click");
+    }
+
+    let info = browser.evaluate(
+        "JSON.stringify({width:innerWidth,height:innerHeight})"
+    ).await?;
+    let parsed: serde_json::Value = if let Some(s) = info.as_str() {
+        serde_json::from_str(s)?
+    } else {
+        info
+    };
+    let vp_w = parsed["width"].as_f64().unwrap_or(0.0);
+    let vp_h = parsed["height"].as_f64().unwrap_or(0.0);
+
+    let min_x = rect_x.max(0.0);
+    let min_y = rect_y.max(0.0);
+    let max_x = if vp_w > 1.0 { (rect_x + rect_w).min(vp_w - 1.0) } else { rect_x + rect_w };
+    let max_y = if vp_h > 1.0 { (rect_y + rect_h).min(vp_h - 1.0) } else { rect_y + rect_h };
+
+    let vis_w = max_x - min_x;
+    let vis_h = max_y - min_y;
+    if vis_w <= 0.5 || vis_h <= 0.5 {
+        anyhow::bail!("Element rect is outside the current viewport ({vp_w} x {vp_h})");
+    }
+
+    let margin_x = (vis_w * 0.2).max(2.0).min(vis_w * 0.45);
+    let margin_y = (vis_h * 0.2).max(2.0).min(vis_h * 0.45);
+    let (click_x, click_y) = {
+        let mut rng = rand::rng();
+        let x = if vis_w <= 2.0 {
+            min_x + vis_w * 0.5
+        } else {
+            rng.random_range((min_x + margin_x)..=(max_x - margin_x))
+        };
+        let y = if vis_h <= 2.0 {
+            min_y + vis_h * 0.5
+        } else {
+            rng.random_range((min_y + margin_y)..=(max_y - margin_y))
+        };
+        (x, y)
+    };
 
     // 1. Move to target point
     browser.cdp.command("Input.dispatchMouseEvent", json!({

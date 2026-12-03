@@ -19,16 +19,43 @@ pub struct SafetyBreakDetails {
     pub remaining_seconds: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IgPageState {
+    Healthy,
+    ActionRestricted(String),
+    Checkpoint(String),
+    Suspended(String),
+    LoginRequired(String),
+    Loading,
+}
+
+#[derive(Debug, Clone)]
+enum FollowOutcome {
+    Followed,
+    ActionRestricted,
+    TargetUnavailable,
+}
+
 #[derive(Debug, Clone)]
 pub enum LoopResult {
     Completed(usize),
     SafetyBreak(SafetyBreakDetails),
     AccountNotFound(String),
     InstagramCheckpoint(String),
+    InstagramSuspended(String),
+    InstagramLoginRequired(String),
+    NotLoggedIn(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    PrSocial,
+    Instagram,
 }
 
 pub struct SocialAutomation {
     pub worker_id: usize,
+    pub endpoint: String,
     pr_browser: Browser,
     ig_browser: Browser,
     logger: TaskLogger,
@@ -41,6 +68,10 @@ pub struct SocialAutomation {
     skip_chance_pct: u32,
     initial_delay_secs: u64,
     pub fast_mode: bool,
+    pub background_mode: bool,
+    pub skip_ten_task_cooldown: bool,
+    pub ig_username: String,
+    active_tab: Option<ActiveTab>,
 }
 
 impl SocialAutomation {
@@ -51,19 +82,44 @@ impl SocialAutomation {
         max_delay_secs: u64,
         initial_delay_secs: u64,
         fast_mode: bool,
+        background_mode: bool,
     ) -> Result<Self> {
-        println!("[Worker #{worker_id}] Connecting to PR.Social tab at {endpoint}...");
+        if background_mode {
+            crate::batch_orchestrator::win_zorder::ensure_endpoint_pid(endpoint).await;
+        }
+
+        crate::tui::worker_log(worker_id, format!("Menghubungkan tab PR.Social di {endpoint}..."));
         let pr_browser = Browser::connect(endpoint, Some("pr.social")).await
             .with_context(|| format!("[Worker #{worker_id}] Cannot find PR.Social tab on {endpoint}. Ensure PR.Social is open."))?;
 
-        println!("[Worker #{worker_id}] Connecting or preparing Instagram tab at {endpoint}...");
-        let ig_browser = Browser::ensure_tab(endpoint, "instagram.com", "https://www.instagram.com").await
-            .with_context(|| format!("[Worker #{worker_id}] Cannot connect to Instagram tab on {endpoint}."))?;
+        crate::tui::worker_log(worker_id, format!("Menyiapkan tab Instagram di {endpoint}..."));
+        let ig_browser = if background_mode {
+            let guard = crate::batch_orchestrator::win_zorder::begin_background_tab_switch(endpoint);
+            let res = Browser::ensure_tab(endpoint, "instagram.com", "https://www.instagram.com").await;
+            guard.finish();
+            res
+        } else {
+            Browser::ensure_tab(endpoint, "instagram.com", "https://www.instagram.com").await
+        }
+        .with_context(|| format!("[Worker #{worker_id}] Cannot connect to Instagram tab on {endpoint}."))?;
+
+        let ig_username = Self::fetch_ig_username(&ig_browser).await.unwrap_or_default();
+        let ig_label = if !ig_username.is_empty() {
+            crate::server::cache_account(worker_id, &ig_username).await;
+            format!("@{ig_username} (ACTIVE)")
+        } else {
+            crate::server::get_cached_account(worker_id)
+                .await
+                .map(|u| format!("@{u} (ACTIVE)"))
+                .unwrap_or_else(|| "-".into())
+        };
+        crate::tui::update_worker(worker_id, None, Some("ACTIVE"), Some(&ig_label), Some("Terhubung, siap mulai"));
 
         let logger = TaskLogger::new(worker_id)?;
 
-        Ok(Self {
+        let mut instance = Self {
             worker_id,
+            endpoint: endpoint.to_string(),
             pr_browser,
             ig_browser,
             logger,
@@ -76,21 +132,172 @@ impl SocialAutomation {
             skip_chance_pct: if fast_mode { 0 } else { 5 },
             initial_delay_secs: if fast_mode { 0 } else { initial_delay_secs },
             fast_mode,
-        })
+            background_mode,
+            skip_ten_task_cooldown: false,
+            ig_username,
+            active_tab: None,
+        };
+
+        // Selalu aktifkan tab PR.Social agar tab yang terbuka sesuai dengan task yang dikerjakan;
+        // di background_mode, window Chrome tetap ditahan di HWND_BOTTOM.
+        let _ = instance.focus_tab(ActiveTab::PrSocial).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        Ok(instance)
+    }
+
+    /// Mengaktifkan tab target secara nyata di dalam jendela Chrome (Page.bringToFront).
+    /// Saat `background_mode` aktif, guard Z-order menahan jendela Chrome di HWND_BOTTOM
+    /// tanpa mencuri fokus dari window user yang sedang terbuka.
+    async fn focus_tab(&mut self, tab: ActiveTab) -> Result<()> {
+        if self.active_tab == Some(tab) {
+            return Ok(());
+        }
+        let browser = match tab {
+            ActiveTab::PrSocial => &self.pr_browser,
+            ActiveTab::Instagram => &self.ig_browser,
+        };
+
+        if self.background_mode {
+            let guard = crate::batch_orchestrator::win_zorder::begin_background_tab_switch(&self.endpoint);
+            let res = browser.bring_to_front().await;
+            guard.finish();
+            res?;
+        } else {
+            browser.bring_to_front().await?;
+        }
+
+        self.active_tab = Some(tab);
+        Ok(())
+    }
+
+    async fn recover_tab(&mut self, tab: ActiveTab) -> Result<()> {
+        let (target_filter, default_url) = match tab {
+            ActiveTab::PrSocial => ("pr.social", "https://www.pr.social/tasks"),
+            ActiveTab::Instagram => ("instagram.com", "https://www.instagram.com"),
+        };
+
+        let browser = if self.background_mode {
+            let guard = crate::batch_orchestrator::win_zorder::begin_background_tab_switch(&self.endpoint);
+            let res = Browser::ensure_tab(&self.endpoint, target_filter, default_url).await;
+            guard.finish();
+            res?
+        } else {
+            Browser::ensure_tab(&self.endpoint, target_filter, default_url).await?
+        };
+
+        match tab {
+            ActiveTab::PrSocial => self.pr_browser = browser,
+            ActiveTab::Instagram => self.ig_browser = browser,
+        }
+        self.active_tab = None;
+        Ok(())
+    }
+
+    fn ensure_background_zorder(&self) {
+        if self.background_mode {
+            crate::batch_orchestrator::win_zorder::ensure_below_non_worker(&self.endpoint);
+        }
+    }
+
+    /// Klik fisik via CDP mouse events pada elemen PR.Social yang ditandai `data-pr-click-target="1"`.
+    async fn click_pr_rect_or_fallback(&self, res: &Value) -> Result<()> {
+        let clicked_cdp = if let Some(rect) = res.get("rect") {
+            let rx = rect["x"].as_f64().unwrap_or(0.0);
+            let ry = rect["y"].as_f64().unwrap_or(0.0);
+            let rw = rect["width"].as_f64().unwrap_or(0.0);
+            let rh = rect["height"].as_f64().unwrap_or(0.0);
+            if rw > 2.0 && rh > 2.0 {
+                input::fast_cdp_click(&self.pr_browser, rx, ry, rw, rh).await.is_ok()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !clicked_cdp {
+            let _ = self.pr_browser.evaluate(r#"
+                (() => {
+                    const el = document.querySelector('[data-pr-click-target="1"]');
+                    if (el) {
+                        el.removeAttribute('data-pr-click-target');
+                        el.click();
+                    }
+                })()
+            "#).await;
+        } else {
+            let _ = self.pr_browser.evaluate(r#"
+                (() => {
+                    document.querySelectorAll('[data-pr-click-target]').forEach(e => e.removeAttribute('data-pr-click-target'));
+                })()
+            "#).await;
+        }
+        Ok(())
     }
 
     pub async fn run_loop(&mut self, max_tasks: Option<usize>, session_limit: Option<usize>) -> Result<LoopResult> {
         let wid = self.worker_id;
         let session_start = Instant::now();
+        let target_total = max_tasks.unwrap_or(0);
+        crate::tui::update_worker(wid, Some((0, target_total)), Some("ACTIVE"), None, Some("Memulai loop task..."));
+
+        // Catch accounts that already open onto an IG checkpoint/suspended/login screen.
+        let _ = self.focus_tab(ActiveTab::Instagram).await;
+        let startup_state = self.inspect_instagram_account_health().await;
+        match startup_state {
+            IgPageState::Checkpoint(detail) => {
+                let ig_label = if self.ig_username.is_empty() {
+                    "CHECKPOINT".to_string()
+                } else {
+                    format!("@{} (CHECKPOINT)", self.ig_username)
+                };
+                crate::tui::update_worker(wid, Some((0, target_total)), Some("CHECKPOINT"), Some(&ig_label), Some("Butuh verifikasi manual IG"));
+                crate::tui::worker_log(wid, format!("FATAL: Akun Instagram sudah dalam status Checkpoint/Verifikasi! ({detail})"));
+                crate::server::record_verification_alert(wid, &self.ig_username, "Instagram Checkpoint", &detail).await;
+                return Ok(LoopResult::InstagramCheckpoint(detail));
+            }
+            IgPageState::Suspended(detail) => {
+                let ig_label = if self.ig_username.is_empty() {
+                    "SUSPENDED".to_string()
+                } else {
+                    format!("@{} (SUSPENDED)", self.ig_username)
+                };
+                crate::tui::update_worker(wid, Some((0, target_total)), Some("SUSPENDED"), Some(&ig_label), Some("Akun IG ditangguhkan / suspended"));
+                crate::tui::worker_log(wid, format!("FATAL: Akun Instagram terkena SUSPEND! ({detail})"));
+                crate::server::record_verification_alert(wid, &self.ig_username, "Instagram Suspended", &detail).await;
+                return Ok(LoopResult::InstagramSuspended(detail));
+            }
+            IgPageState::LoginRequired(detail) => {
+                let ig_label = if self.ig_username.is_empty() {
+                    "LOGIN".to_string()
+                } else {
+                    format!("@{} (LOGIN)", self.ig_username)
+                };
+                crate::tui::update_worker(wid, Some((0, target_total)), Some("LOGIN"), Some(&ig_label), Some("Perlu login ulang IG"));
+                crate::tui::worker_log(wid, format!("FATAL: Akun Instagram belum login / sesi habis! ({detail})"));
+                crate::server::record_verification_alert(wid, &self.ig_username, "Login Required", &detail).await;
+                return Ok(LoopResult::InstagramLoginRequired(detail));
+            }
+            IgPageState::Healthy | IgPageState::ActionRestricted(_) | IgPageState::Loading => {
+                // Jika worker sebelumnya kena alert tetapi sekarang akun sudah normal, bersihkan alert lama otomatis.
+                crate::server::clear_alert(wid).await;
+            }
+        }
+
+        // Kembalikan tab aktif ke PR.Social sebelum menunggu / mencari task
+        let _ = self.focus_tab(ActiveTab::PrSocial).await;
 
         if !self.fast_mode && self.initial_delay_secs > 0 {
-            println!("[Worker #{wid}] Desync delay: menunggu {} detik sebelum mulai...", self.initial_delay_secs);
+            crate::tui::worker_log(wid, format!("Desync delay {}s sebelum mulai", self.initial_delay_secs));
             tokio::time::sleep(Duration::from_secs(self.initial_delay_secs)).await;
         }
 
         let mut completed: usize = 0;
         let mut errors: usize = 0;
         let mut session_completed: usize = 0;
+        let mut pr_missing_quick_reloads: u8 = 0;
+        let mut pr_missing_waited_one_min: bool = false;
         let mut next_batch_target = if self.fast_mode {
             usize::MAX
         } else {
@@ -103,64 +310,64 @@ impl SocialAutomation {
             session_limit.map(|base| {
                 let jitter = rand::rng().random_range(0..=15);
                 let cap = base.saturating_sub(8) + jitter;
-                println!("[Worker #{wid}] Session limit: istirahat panjang setelah {cap} task.");
+                crate::tui::worker_log(wid, format!("Session limit: istirahat panjang setelah {cap} task"));
                 cap
             })
         };
 
         if self.fast_mode {
-            println!("[Worker #{wid}] >>> FAST MODE AKTIF <<<");
-            println!("[Worker #{wid}] Mode Cepat: Jeda antar-task {}s, tanpa random jitter, tanpa scroll explore. Cooldown 1 menit setiap 10 task.", self.min_delay_secs);
+            crate::tui::worker_log(wid, format!("Fast mode aktif (jeda antar-task {}s)", self.min_delay_secs));
         } else {
-            println!("[Worker #{wid}] Jeda antar-task: {}-{} detik (random jitter)", self.min_delay_secs, self.max_delay_secs);
-            println!("[Worker #{wid}] Batch cooldown setelah {} task pertama.", next_batch_target);
+            crate::tui::worker_log(wid, format!("Jeda antar-task {}-{}s", self.min_delay_secs, self.max_delay_secs));
         }
 
         loop {
             if let Some(max) = max_tasks {
                 if completed >= max {
-                    println!("\n[Worker #{wid}] Reached maximum tasks ({max}). Done!");
+                    crate::tui::update_worker(wid, Some((completed, target_total)), Some("DONE"), None, Some("Target task batch tercapai"));
+                    crate::tui::worker_log(wid, format!("Mencapai target {max} task. Selesai."));
                     break;
                 }
             }
 
-            // Session limit (only in normal mode)
             if !self.fast_mode {
                 if let Some(cap) = session_cap {
                     if session_completed >= cap {
                         let break_secs = rand::rng().random_range(900..=1800);
-                        println!("\n[Worker #{wid}] [SESSION BREAK] {session_completed} task selesai. Istirahat {:.0} menit...", break_secs as f64 / 60.0);
+                        crate::tui::update_worker(wid, None, Some("BREAK"), None, Some("Session break panjang"));
+                        crate::tui::worker_log(wid, format!("Session break {:.0} menit...", break_secs as f64 / 60.0));
                         countdown(wid, break_secs, 60).await;
                         session_completed = 0;
                         let new_cap = session_limit.unwrap_or(80).saturating_sub(8) + rand::rng().random_range(0..=15_usize);
-                        println!("[Worker #{wid}] Session berikutnya: istirahat setelah {new_cap} task.");
+                        crate::tui::worker_log(wid, format!("Session berikutnya setelah {new_cap} task"));
                         next_batch_target = completed + rand::rng().random_range(self.batch_min..=self.batch_max);
                     }
                 }
             }
 
-            // Random skip (only in normal mode)
             if !self.fast_mode && self.skip_chance_pct > 0 {
                 if rand::rng().random_range(0..100_u32) < self.skip_chance_pct {
-                    println!("\n[Worker #{wid}] Melewati task (random skip).");
+                    crate::tui::worker_log(wid, "Melewati task (random skip)");
+                    let _ = self.focus_tab(ActiveTab::PrSocial).await;
                     let _ = self.click_next_task_js().await;
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     continue;
                 }
             }
 
-            println!("\n========================================");
-            println!("  [Worker #{wid}] Task #{}", completed + 1);
-            println!("========================================");
-
+            crate::tui::update_worker(wid, Some((completed, target_total)), Some("ACTIVE"), None, Some(&format!("Task #{} mencari di PR.Social", completed + 1)));
             let task_start = Instant::now();
 
-            match self.execute_single_task().await {
+            match self.execute_single_task(target_total).await {
                 Ok(info) => {
                     completed += 1;
                     session_completed += 1;
+                    pr_missing_quick_reloads = 0;
+                    pr_missing_waited_one_min = false;
                     let dur = task_start.elapsed().as_millis() as u64;
-                    println!("[Worker #{wid}] [OK] Task #{completed} selesai ({dur}ms): {info}");
+                    let handle = short_ig_target(&info);
+                    crate::tui::update_worker(wid, Some((completed, target_total)), Some("ACTIVE"), None, Some(&format!("OK {handle} ({dur}ms)")));
+                    crate::tui::worker_log(wid, format!("[OK] Task #{completed} ({dur}ms): {info}"));
 
                     if let Err(e) = self.logger.log_task(&TaskRecord {
                         timestamp: Local::now().to_rfc3339(),
@@ -172,39 +379,34 @@ impl SocialAutomation {
                         status: "success".into(),
                         error: None,
                     }) {
-                        eprintln!("[Worker #{wid}] Log error: {e}");
+                        crate::tui::worker_log(wid, format!("Log error: {e}"));
                     }
 
-                    // Cooldown check
-                    if self.fast_mode {
+                    // Cooldown check (skipped under batch_orchestrator since batches rotate every 25 tasks).
+                    if self.fast_mode && !self.skip_ten_task_cooldown {
                         if completed > 0 && completed % 10 == 0 {
-                            println!("\n[Worker #{wid}] [COOLDOWN] Berhasil menyelesaikan {} task. Istirahat 1 menit (60 detik)...", completed);
+                            crate::tui::update_worker(wid, None, Some("COOLDOWN"), None, Some("Istirahat 60s setiap 10 task"));
+                            crate::tui::worker_log(wid, format!("Cooldown 60 detik setelah {completed} task..."));
                             countdown(wid, 60, 10).await;
-                            println!("[Worker #{wid}] Istirahat 1 menit selesai! Me-reload halaman PR.Social...");
-                            let _ = self.pr_browser.bring_to_front().await;
+                            let _ = self.focus_tab(ActiveTab::PrSocial).await;
                             let _ = self.pr_browser.reload().await;
+                            self.ensure_background_zorder();
                             tokio::time::sleep(Duration::from_millis(2000)).await;
 
                             let break_info = self.check_safety_break_details().await.unwrap_or_default();
                             if break_info.detected {
-                                println!("\n🛑 [Worker #{wid}] TERDETEKSI: 'A break to keep your accounts safe'!");
-                                if !break_info.display_duration.is_empty() {
-                                    println!("   Durasi timeout website: {} (sisa {} detik)", break_info.display_duration, break_info.remaining_seconds);
-                                }
-                                println!("🛑 [Worker #{wid}] PR.Social mewajibkan istirahat akun. Worker #{wid} BERHENTI otomatis.\n");
+                                crate::tui::update_worker(wid, None, Some("BREAK"), None, Some("Terdeteksi safety break PR.Social"));
                                 let total_secs = session_start.elapsed().as_secs();
                                 let _ = self.logger.write_summary(completed, errors, total_secs);
                                 return Ok(LoopResult::SafetyBreak(break_info));
                             }
-                            println!("[Worker #{wid}] Halaman PR.Social siap. Melanjutkan task berikutnya...\n");
                         }
-                    } else if completed >= next_batch_target {
+                    } else if !self.fast_mode && completed >= next_batch_target {
                         let cool = rand::rng().random_range(self.cooldown_min_secs..=self.cooldown_max_secs);
-                        println!("\n[Worker #{wid}] [BATCH COOLDOWN] {completed} task. Istirahat {cool} detik...");
+                        crate::tui::update_worker(wid, None, Some("COOLDOWN"), None, Some(&format!("Batch cooldown {cool}s")));
                         countdown(wid, cool, 15).await;
                         let next_step = rand::rng().random_range(self.batch_min..=self.batch_max);
                         next_batch_target = completed + next_step;
-                        println!("[Worker #{wid}] Batch berikutnya setelah +{next_step} task (task ke-{next_batch_target}).\n");
                     }
                 }
                 Err(e) => {
@@ -214,42 +416,209 @@ impl SocialAutomation {
 
                     if err_msg.contains("SAFETY_BREAK_DETECTED") {
                         let details = self.check_safety_break_details().await.unwrap_or_default();
-                        println!("\n🛑 [Worker #{wid}] TERDETEKSI: 'A break to keep your accounts safe'!");
-                        if !details.display_duration.is_empty() {
-                            println!("   Durasi timeout website: {} (sisa {} detik)", details.display_duration, details.remaining_seconds);
-                        }
-                        println!("🛑 [Worker #{wid}] Worker #{wid} BERHENTI untuk menunggu cooldown.\n");
+                        crate::tui::update_worker(
+                            wid,
+                            Some((completed, target_total)),
+                            Some("BREAK"),
+                            None,
+                            Some(&format!("Safety break {}", details.display_duration)),
+                        );
+                        crate::tui::worker_log(wid, format!("Safety break terdeteksi ({} / sisa {}s)", details.display_duration, details.remaining_seconds));
                         let total_secs = session_start.elapsed().as_secs();
                         let _ = self.logger.write_summary(completed, errors, total_secs);
                         return Ok(LoopResult::SafetyBreak(details));
                     }
 
-                    let is_checkpoint = err_msg.contains("INSTAGRAM_CHECKPOINT")
-                        || self.check_instagram_checkpoint().await.unwrap_or(false);
-
-                    if is_checkpoint {
-                        println!("\n🛑 [Worker #{wid}] FATAL TERDETEKSI: Instagram Checkpoint / Challenge Verifikasi!");
-                        println!("🛑 [Worker #{wid}] Akun Instagram memerlukan verifikasi manual (SMS/Email/Captcha).");
-                        println!("🛑 [Worker #{wid}] Menghentikan Worker #{wid} agar akun aman dari penangguhan.\n");
+                    if let Some(detail) = err_msg.strip_prefix("INSTAGRAM_SUSPENDED:").map(|s| s.trim().to_string()) {
+                        let ig_label = if self.ig_username.is_empty() {
+                            "SUSPENDED".to_string()
+                        } else {
+                            format!("@{} (SUSPENDED)", self.ig_username)
+                        };
+                        crate::tui::update_worker(
+                            wid,
+                            Some((completed, target_total)),
+                            Some("SUSPENDED"),
+                            Some(&ig_label),
+                            Some("Akun IG ditangguhkan / suspended"),
+                        );
+                        crate::tui::worker_log(wid, format!("FATAL: Akun Instagram terkena SUSPEND! ({detail})"));
                         let total_secs = session_start.elapsed().as_secs();
                         let _ = self.logger.write_summary(completed, errors, total_secs);
-                        return Ok(LoopResult::InstagramCheckpoint("Instagram Checkpoint Verification".into()));
+                        crate::server::record_verification_alert(wid, &self.ig_username, "Instagram Suspended", &detail).await;
+                        return Ok(LoopResult::InstagramSuspended(detail));
                     }
 
-                    // Deteksi ACCOUNT_NOT_FOUND dari pesan error atau langsung dari inspect halaman PR.Social
+                    if let Some(detail) = err_msg.strip_prefix("INSTAGRAM_CHECKPOINT:").map(|s| s.trim().to_string()) {
+                        let ig_label = if self.ig_username.is_empty() {
+                            "CHECKPOINT".to_string()
+                        } else {
+                            format!("@{} (CHECKPOINT)", self.ig_username)
+                        };
+                        crate::tui::update_worker(
+                            wid,
+                            Some((completed, target_total)),
+                            Some("CHECKPOINT"),
+                            Some(&ig_label),
+                            Some("Butuh verifikasi manual IG"),
+                        );
+                        crate::tui::worker_log(wid, format!("FATAL: Instagram Checkpoint terdeteksi! ({detail})"));
+                        let total_secs = session_start.elapsed().as_secs();
+                        let _ = self.logger.write_summary(completed, errors, total_secs);
+                        crate::server::record_verification_alert(wid, &self.ig_username, "Instagram Checkpoint", &detail).await;
+                        return Ok(LoopResult::InstagramCheckpoint(detail));
+                    }
+
+                    if let Some(detail) = err_msg.strip_prefix("INSTAGRAM_LOGIN_REQUIRED:").map(|s| s.trim().to_string()) {
+                        let ig_label = if self.ig_username.is_empty() {
+                            "LOGIN".to_string()
+                        } else {
+                            format!("@{} (LOGIN)", self.ig_username)
+                        };
+                        crate::tui::update_worker(
+                            wid,
+                            Some((completed, target_total)),
+                            Some("LOGIN"),
+                            Some(&ig_label),
+                            Some("Perlu login ulang IG"),
+                        );
+                        crate::tui::worker_log(wid, format!("FATAL: Sesi Instagram perlu login ulang! ({detail})"));
+                        let total_secs = session_start.elapsed().as_secs();
+                        let _ = self.logger.write_summary(completed, errors, total_secs);
+                        crate::server::record_verification_alert(wid, &self.ig_username, "Login Required", &detail).await;
+                        return Ok(LoopResult::InstagramLoginRequired(detail));
+                    }
+
+                    if !err_msg.contains("FOLLOW_BUTTON_NOT_FOUND") {
+                        match self.inspect_instagram_state().await {
+                            Ok(IgPageState::Suspended(detail)) => {
+                                let ig_label = if self.ig_username.is_empty() {
+                                    "SUSPENDED".to_string()
+                                } else {
+                                    format!("@{} (SUSPENDED)", self.ig_username)
+                                };
+                                crate::tui::update_worker(wid, Some((completed, target_total)), Some("SUSPENDED"), Some(&ig_label), Some("Akun IG ditangguhkan / suspended"));
+                                crate::tui::worker_log(wid, format!("FATAL: Akun Instagram terkena SUSPEND! ({detail})"));
+                                let total_secs = session_start.elapsed().as_secs();
+                                let _ = self.logger.write_summary(completed, errors, total_secs);
+                                crate::server::record_verification_alert(wid, &self.ig_username, "Instagram Suspended", &detail).await;
+                                return Ok(LoopResult::InstagramSuspended(detail));
+                            }
+                            Ok(IgPageState::Checkpoint(detail)) => {
+                                let ig_label = if self.ig_username.is_empty() {
+                                    "CHECKPOINT".to_string()
+                                } else {
+                                    format!("@{} (CHECKPOINT)", self.ig_username)
+                                };
+                                crate::tui::update_worker(wid, Some((completed, target_total)), Some("CHECKPOINT"), Some(&ig_label), Some("Butuh verifikasi manual IG"));
+                                crate::tui::worker_log(wid, format!("FATAL: Instagram Checkpoint terdeteksi! ({detail})"));
+                                let total_secs = session_start.elapsed().as_secs();
+                                let _ = self.logger.write_summary(completed, errors, total_secs);
+                                crate::server::record_verification_alert(wid, &self.ig_username, "Instagram Checkpoint", &detail).await;
+                                return Ok(LoopResult::InstagramCheckpoint(detail));
+                            }
+                            Ok(IgPageState::LoginRequired(detail)) => {
+                                let ig_label = if self.ig_username.is_empty() {
+                                    "LOGIN".to_string()
+                                } else {
+                                    format!("@{} (LOGIN)", self.ig_username)
+                                };
+                                crate::tui::update_worker(wid, Some((completed, target_total)), Some("LOGIN"), Some(&ig_label), Some("Perlu login ulang IG"));
+                                crate::tui::worker_log(wid, format!("FATAL: Sesi Instagram perlu login ulang! ({detail})"));
+                                let total_secs = session_start.elapsed().as_secs();
+                                let _ = self.logger.write_summary(completed, errors, total_secs);
+                                crate::server::record_verification_alert(wid, &self.ig_username, "Login Required", &detail).await;
+                                return Ok(LoopResult::InstagramLoginRequired(detail));
+                            }
+                            _ => {}
+                        }
+                    }
+
                     let is_account_missing = err_msg.contains("ACCOUNT_NOT_FOUND")
                         || self.check_account_not_found().await.unwrap_or(false);
 
                     if is_account_missing {
-                        println!("\n❌ [Worker #{wid}] FATAL TERDETEKSI: 'We cannot find your Instagram account'!");
-                        println!("❌ [Worker #{wid}] Akun Instagram tidak ditemukan / bermasalah pada profil ini.");
-                        println!("❌ [Worker #{wid}] Menghentikan Worker #{wid} secara permanen.\n");
+                        if pr_missing_quick_reloads < 3 {
+                            pr_missing_quick_reloads += 1;
+                            crate::tui::update_worker(
+                                wid,
+                                Some((completed, target_total)),
+                                Some("RETRY"),
+                                None,
+                                Some(&format!("PR.Social delay, reload ({pr_missing_quick_reloads}/3)")),
+                            );
+                            crate::tui::worker_log(
+                                wid,
+                                format!("PR.Social menampilkan 'cannot/couldn't find IG' (kemungkinan delay sync), reload ({pr_missing_quick_reloads}/3)..."),
+                            );
+                            let _ = self.focus_tab(ActiveTab::PrSocial).await;
+                            let _ = self.pr_browser.navigate("https://www.pr.social/tasks").await;
+                            self.ensure_background_zorder();
+                            tokio::time::sleep(Duration::from_millis(2500)).await;
+                            continue;
+                        }
+
+                        if !pr_missing_waited_one_min {
+                            pr_missing_waited_one_min = true;
+                            crate::tui::worker_log(
+                                wid,
+                                "PR.Social masih menampilkan 'cannot/couldn't find IG'. Menunggu 1 menit lalu reload & coba lagi...",
+                            );
+                            countdown(wid, 60, 15).await;
+                            let _ = self.focus_tab(ActiveTab::PrSocial).await;
+                            let _ = self.pr_browser.navigate("https://www.pr.social/tasks").await;
+                            self.ensure_background_zorder();
+                            tokio::time::sleep(Duration::from_millis(2500)).await;
+                            continue;
+                        }
+
+                        let ig_label = if self.ig_username.is_empty() {
+                            "SLEEP".to_string()
+                        } else {
+                            format!("@{} (SLEEP)", self.ig_username)
+                        };
+                        crate::tui::update_worker(
+                            wid,
+                            Some((completed, target_total)),
+                            Some("SLEEP"),
+                            Some(&ig_label),
+                            Some("PR.Social delay — tidur hingga batch berikutnya"),
+                        );
+                        crate::tui::worker_log(
+                            wid,
+                            "PR.Social masih belum update setelah reload & tunggu 1 menit. Worker tidur sementara hingga ditugaskan batch kembali.",
+                        );
                         let total_secs = session_start.elapsed().as_secs();
                         let _ = self.logger.write_summary(completed, errors, total_secs);
-                        return Ok(LoopResult::AccountNotFound("We cannot find your Instagram account".into()));
+                        return Ok(LoopResult::AccountNotFound("PR.Social delay: couldn't/cannot find your Instagram account".into()));
                     }
 
-                    eprintln!("[Worker #{wid}] [ERROR] Task gagal: {e:#}");
+                    let is_not_logged_in = err_msg.contains("NOT_LOGGED_IN")
+                        || self.check_pr_not_logged_in().await.unwrap_or(false);
+
+                    if is_not_logged_in {
+                        crate::tui::worker_log(wid, "PR.Social mengarah ke /login (belum login). Menjeda worker...");
+                        let total_secs = session_start.elapsed().as_secs();
+                        let _ = self.logger.write_summary(completed, errors, total_secs);
+                        crate::server::record_verification_alert(
+                            wid,
+                            "",
+                            "PR.Social Login Required",
+                            "PR.Social mengarah ke /login (belum login)",
+                        )
+                        .await;
+                        crate::tui::update_worker(
+                            wid,
+                            Some((completed, target_total)),
+                            Some("LOGIN"),
+                            None,
+                            Some("PR.Social /login (belum login)"),
+                        );
+                        return Ok(LoopResult::NotLoggedIn("PR.Social redirected to /login".into()));
+                    }
+
+                    crate::tui::update_worker(wid, Some((completed, target_total)), Some("ERROR"), None, Some(&format!("Retry: {err_msg}")));
+                    crate::tui::worker_log(wid, format!("[ERROR] Task gagal: {e:#}"));
 
                     let _ = self.logger.log_task(&TaskRecord {
                         timestamp: Local::now().to_rfc3339(),
@@ -262,18 +631,22 @@ impl SocialAutomation {
                         error: Some(format!("{e:#}")),
                     });
 
-                    // Auto-recovery / un-stuck: Reload PR.Social halaman tasks
-                    println!("[Worker #{wid}] 🔄 Terjadi kendala / ngestuck ({e:#}). Me-reload halaman PR.Social ke https://www.pr.social/tasks...");
-                    let _ = self.pr_browser.bring_to_front().await;
+                    if err_msg.contains("closed connection") || err_msg.contains("CDP command") || err_msg.contains("WebSocket") || err_msg.contains("Target") {
+                        crate::tui::worker_log(wid, "Koneksi tab terputus, memulihkan tab...");
+                        let _ = self.recover_tab(ActiveTab::PrSocial).await;
+                        let _ = self.recover_tab(ActiveTab::Instagram).await;
+                    }
+
+                    crate::tui::worker_log(wid, "Reload PR.Social ke /tasks sebelum retry...");
+                    let _ = self.focus_tab(ActiveTab::PrSocial).await;
                     let _ = self.pr_browser.navigate("https://www.pr.social/tasks").await;
+                    self.ensure_background_zorder();
 
                     let err_wait = if self.fast_mode { 2 } else { 5 };
-                    println!("[Worker #{wid}] Menunggu {err_wait} detik sebelum retry...");
                     tokio::time::sleep(Duration::from_secs(err_wait)).await;
                 }
             }
 
-            // Inter-task delay
             let task_delay = if self.fast_mode {
                 self.min_delay_secs
             } else {
@@ -281,93 +654,125 @@ impl SocialAutomation {
             };
 
             if task_delay > 0 {
-                println!("[Worker #{wid}] Jeda {task_delay} detik...");
+                crate::tui::worker_log(wid, format!("Jeda antar-task {task_delay}s..."));
                 tokio::time::sleep(Duration::from_secs(task_delay)).await;
             }
         }
 
         let total_secs = session_start.elapsed().as_secs();
         let _ = self.logger.write_summary(completed, errors, total_secs);
-        println!("[Worker #{wid}] Selesai. Total: {completed} task, {errors} error, {total_secs}s. Log: {}", self.logger.path().display());
+        crate::tui::worker_log(wid, format!("Selesai: {completed} task, {errors} error ({total_secs}s). Log: {}", self.logger.path().display()));
 
         Ok(LoopResult::Completed(completed))
     }
 
-    pub async fn execute_single_task(&self) -> Result<String> {
+    pub async fn execute_single_task(&mut self, _target_total: usize) -> Result<String> {
         let wid = self.worker_id;
 
-        // 1. Focus PR.Social tab lebih dulu agar context halaman aktif
-        self.pr_browser.bring_to_front().await?;
+        self.focus_tab(ActiveTab::PrSocial).await?;
         let switch_wait = if self.fast_mode { 100 } else { rand::rng().random_range(500..=1200_u64) };
         tokio::time::sleep(Duration::from_millis(switch_wait)).await;
 
-        // 0. Check for account safety break warning
-        if self.check_safety_break().await.unwrap_or(false) {
-            anyhow::bail!("SAFETY_BREAK_DETECTED: A break to keep your accounts safe");
-        }
-
-        // Check for "We cannot find your Instagram account"
-        if self.check_account_not_found().await.unwrap_or(false) {
-            anyhow::bail!("ACCOUNT_NOT_FOUND: We cannot find your Instagram account");
-        }
-
-        // 2. Read time simulation (skipped in fast mode)
         if !self.fast_mode {
             let read_wait = rand::rng().random_range(1200..=3000_u64);
             tokio::time::sleep(Duration::from_millis(read_wait)).await;
         }
 
-        // 3. Start task and extract Instagram link
         let target_url = self.start_task_and_get_link().await?;
-        println!("[Worker #{wid}] [PR.Social] Target: {target_url}");
+        let handle = short_ig_target(&target_url);
+        crate::tui::worker_log(wid, format!("Buka profil {handle}"));
 
-        // 4. Switch to Instagram tab
-        println!("[Worker #{wid}] [Instagram] Navigasi ke profil...");
-        self.ig_browser.bring_to_front().await?;
+        if self.focus_tab(ActiveTab::Instagram).await.is_err() {
+            crate::tui::worker_log(wid, "Memulihkan tab Instagram...");
+            if self.recover_tab(ActiveTab::Instagram).await.is_ok() {
+                let _ = self.focus_tab(ActiveTab::Instagram).await;
+            }
+        }
+
         let tab_switch_wait = if self.fast_mode { 100 } else { rand::rng().random_range(600..=1500_u64) };
         tokio::time::sleep(Duration::from_millis(tab_switch_wait)).await;
 
-        self.ig_browser.navigate(&target_url).await?;
+        if let Err(e) = self.ig_browser.navigate(&target_url).await {
+            let e_str = format!("{e:#}");
+            if e_str.contains("closed connection") || e_str.contains("CDP command") {
+                crate::tui::worker_log(wid, "Reconnect tab Instagram setelah putus...");
+                if self.recover_tab(ActiveTab::Instagram).await.is_ok() {
+                    let _ = self.focus_tab(ActiveTab::Instagram).await;
+                    self.ig_browser.navigate(&target_url).await?;
+                } else {
+                    return Err(e);
+                }
+            } else {
+                return Err(e);
+            }
+        }
+        self.ensure_background_zorder();
 
-        // 5. Wait for page load
         let load_wait = if self.fast_mode { 1200 } else { rand::rng().random_range(2500..=4000_u64) };
         tokio::time::sleep(Duration::from_millis(load_wait)).await;
 
-        // Cek apakah akun terkena Checkpoint verifikasi Instagram
-        if self.check_instagram_checkpoint().await.unwrap_or(false) {
-            anyhow::bail!("INSTAGRAM_CHECKPOINT: Terdeteksi Checkpoint / Challenge verifikasi Instagram");
+        match self.inspect_instagram_state().await? {
+            IgPageState::Suspended(detail) => anyhow::bail!("INSTAGRAM_SUSPENDED: {detail}"),
+            IgPageState::Checkpoint(detail) => anyhow::bail!("INSTAGRAM_CHECKPOINT: {detail}"),
+            IgPageState::LoginRequired(detail) => anyhow::bail!("INSTAGRAM_LOGIN_REQUIRED: {detail}"),
+            IgPageState::ActionRestricted(detail) => {
+                crate::tui::worker_log(wid, format!("Peringatan IG saat buka profil ({detail}) — abaikan, lanjut Check my follow"));
+                let _ = self.dismiss_ig_restriction_dialog().await;
+                self.focus_tab(ActiveTab::PrSocial).await?;
+                let _ = self.click_check_my_follow().await;
+                if !self.try_click_next_task(12).await? {
+                    let _ = self.close_pr_task_modal_or_reload().await;
+                }
+                return Ok(target_url);
+            }
+            IgPageState::Healthy | IgPageState::Loading => {}
         }
 
-        // Micro-scroll instan (trigger event scroll & interaksi nyata di viewport)
+        if self.is_ig_target_unavailable().await.unwrap_or(false) {
+            return self.finish_unavailable_target_task(&target_url).await;
+        }
+
         let scroll_amount = rand::rng().random_range(120.0..=220.0);
         let _ = input::fast_micro_scroll(&self.ig_browser, scroll_amount).await;
         let scroll_wait = if self.fast_mode { 200 } else { 500 };
         tokio::time::sleep(Duration::from_millis(scroll_wait)).await;
 
-        // 6. Browse profile (skipped in fast mode)
         if !self.fast_mode {
             self.browse_instagram_profile().await;
         }
 
-        // 7. Click Follow button
-        self.click_instagram_follow().await?;
+        crate::tui::worker_log(wid, format!("Klik Follow {handle}"));
+        let follow_outcome = self.click_instagram_follow().await?;
 
-        // Jeda 1.5 - 2.5 detik (random jitter) setelah follow agar status follow tercatat di server Instagram
-        let check_jitter_ms = rand::rng().random_range(1500..=2500_u64);
-        println!("[Worker #{wid}] Jeda {:.2} detik (jitter 1.5 - 2.5s) sebelum verifikasi (check my follow)...", check_jitter_ms as f64 / 1000.0);
+        if matches!(follow_outcome, FollowOutcome::TargetUnavailable) {
+            return self.finish_unavailable_target_task(&target_url).await;
+        }
+
+        let check_jitter_ms = if matches!(follow_outcome, FollowOutcome::ActionRestricted) {
+            if self.fast_mode { 350 } else { 800 }
+        } else {
+            rand::rng().random_range(1500..=2500_u64)
+        };
+        crate::tui::worker_log(wid, format!("Jeda {:.1}s sebelum verifikasi...", check_jitter_ms as f64 / 1000.0));
         tokio::time::sleep(Duration::from_millis(check_jitter_ms)).await;
 
-        // 8. Return to PR.Social
-        println!("[Worker #{wid}] [PR.Social] Kembali ke PR.Social...");
-        self.pr_browser.bring_to_front().await?;
+        crate::tui::worker_log(wid, "Kembali ke PR.Social, klik Check...");
+        self.focus_tab(ActiveTab::PrSocial).await?;
         let return_wait = if self.fast_mode { 400 } else { rand::rng().random_range(700..=1500_u64) };
         tokio::time::sleep(Duration::from_millis(return_wait)).await;
 
-        // 9. Check my follow (otomatis menangani 'A little too fast' & 'Check again' dengan jeda 1.0-1.5s)
         self.click_check_my_follow().await?;
-
-        // 10. Next task
-        self.click_next_task().await?;
+        match follow_outcome {
+            FollowOutcome::Followed => {
+                self.click_next_task().await?;
+            }
+            FollowOutcome::ActionRestricted | FollowOutcome::TargetUnavailable => {
+                if !self.try_click_next_task(12).await? {
+                    crate::tui::worker_log(wid, "Next task tidak muncul setelah Check my follow, kembali ke feed PR.Social untuk task berikutnya...");
+                    let _ = self.close_pr_task_modal_or_reload().await;
+                }
+            }
+        }
 
         Ok(target_url)
     }
@@ -376,40 +781,72 @@ impl SocialAutomation {
         let wid = self.worker_id;
         let script = r#"
         (() => {
+            document.querySelectorAll('[data-pr-click-target]').forEach(e => e.removeAttribute('data-pr-click-target'));
+            const prepClick = (el) => {
+                el.scrollIntoView({ behavior: 'instant', block: 'center' });
+                el.setAttribute('data-pr-click-target', '1');
+                const r = el.getBoundingClientRect();
+                return { x: r.x, y: r.y, width: r.width, height: r.height };
+            };
+
             const rawHtml = (document.body ? document.body.innerHTML : '').toLowerCase();
             const rawText = (document.body ? (document.body.innerText || document.body.textContent || '') : '').toLowerCase();
             const cleanText = rawText.replace(/\s+/g, ' ');
 
+            const curUrl = window.location.href;
+            const curTitle = document.title || '';
+
+            // Check if user is redirected to Login / Auth page
+            const lowerUrl = curUrl.toLowerCase();
+            if (lowerUrl.includes('/login') || lowerUrl.includes('/auth') || lowerUrl.includes('/signin') ||
+                (cleanText.includes('sign in') && cleanText.includes('password') && !cleanText.includes('task'))) {
+                return { status: "not_logged_in", url: curUrl, title: curTitle };
+            }
+
+            // Check if Cloudflare / Bot challenge
+            if (curTitle.toLowerCase().includes('just a moment') ||
+                curTitle.toLowerCase().includes('attention required') ||
+                cleanText.includes('verify you are human') ||
+                cleanText.includes('security check')) {
+                return { status: "cloudflare_challenge", url: curUrl, title: curTitle };
+            }
+
             // Check for "A break to keep your accounts safe"
-            if (rawHtml.includes('a break to keep your account') || cleanText.includes('a break to keep your account')) {
+            if (cleanText.includes('a break to keep your account') || cleanText.includes('a break to keep your accounts safe')) {
                 return { status: "account_safety_break" };
             }
 
-            // Check for "We cannot find your Instagram account"
-            if (rawHtml.includes('cannot find your instagram') ||
-                rawHtml.includes('cannot find your account') ||
-                cleanText.includes('cannot find your instagram') ||
-                cleanText.includes('cannot find your account') ||
-                /(?:we )?can(?:not|\'t| not) find (?:your )?instagram/i.test(cleanText) ||
-                /cannot find (?:your )?instagram/i.test(rawHtml)) {
+            const isVisible = (el) => {
+                if (!el) return false;
+                const rect = el.getBoundingClientRect();
+                return el.offsetParent !== null || (rect.width > 0 && rect.height > 0);
+            };
+
+            // Check for "We cannot/couldn't find your Instagram account" (hanya pada elemen yang terlihat di layar)
+            const missingAccountEl = Array.from(document.querySelectorAll('b, strong, .alert, .note, .warn, .popup, .modal, [class*="error"], [class*="alert"], p, div, span, h2, h3')).find(el => {
+                if (!isVisible(el)) return false;
+                const t = (el.innerText || '').toLowerCase().replace(/\s+/g, ' ');
+                return t.includes('cannot find your instagram') ||
+                       t.includes('cannot find your account') ||
+                       t.includes("can't find your instagram") ||
+                       t.includes("can't find your account") ||
+                       t.includes("couldn't find your instagram") ||
+                       t.includes("couldn't find your account") ||
+                       t.includes('could not find your instagram') ||
+                       t.includes('could not find your account');
+            });
+            if (missingAccountEl) {
                 return { status: "account_not_found" };
             }
 
-            const boldTags = Array.from(document.querySelectorAll('b, strong, .alert, .note, .warn, .popup, .modal'));
-            if (boldTags.some(el => {
-                const t = (el.innerText || el.textContent || '').toLowerCase().replace(/\s+/g, ' ');
-                return t.includes('cannot find your instagram') || t.includes('cannot find your account');
-            })) {
-                return { status: "account_not_found" };
-            }
-
-            // Check for "No tasks on Instagram right now"
-            const hasNoTasks = rawHtml.includes('no tasks on instagram right now')
-                || rawHtml.includes('no tasks right now')
-                || cleanText.includes('no tasks on instagram right now')
-                || cleanText.includes('no tasks right now')
-                || cleanText.includes('no tasks available');
-            if (hasNoTasks) {
+            // Check for "No tasks on Instagram right now" (hanya jika elemen benar-benar terlihat & tidak ada row aktif)
+            const emptyEl = Array.from(document.querySelectorAll('h1, h2, h3, h4, div, p, span, .alert, .note')).find(el => {
+                const t = (el.innerText || el.textContent || '').trim().toLowerCase();
+                return (t.includes('no tasks on instagram right now') || t.includes('no tasks right now') || t === 'no tasks available')
+                    && el.offsetParent !== null;
+            });
+            const visibleRowCandidates = Array.from(document.querySelectorAll('.trow, button.trow, a.trow, div.trow, [data-coach="row"], [data-row], [class*="trow"]')).filter(r => r.offsetParent !== null);
+            if (emptyEl && visibleRowCandidates.length === 0) {
                 return { status: "no_tasks_right_now" };
             }
 
@@ -427,9 +864,7 @@ impl SocialAutomation {
                 });
 
                 if (openTaskBtn && openTaskBtn.offsetParent !== null && !openTaskBtn.disabled) {
-                    openTaskBtn.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                    openTaskBtn.click();
-                    return { status: "clicked_open_that_task" };
+                    return { status: "clicked_open_that_task", rect: prepClick(openTaskBtn) };
                 }
             }
 
@@ -454,54 +889,186 @@ impl SocialAutomation {
                     nextBtn = btns.find(b => (b.innerText || '').toLowerCase().includes('next'));
                 }
                 if (nextBtn && nextBtn.offsetParent !== null && !nextBtn.disabled) {
-                    nextBtn.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                    nextBtn.click();
-                    return { status: "places_taken_clicked_next" };
+                    return { status: "places_taken_clicked_next", rect: prepClick(nextBtn) };
                 }
                 return { status: "places_taken_waiting_next" };
             }
 
-            // Check for Instagram copy link
-            const copyBtn = document.querySelector('button[data-copy*="instagram.com"], [data-copy*="instagram.com"], button.qb[data-copy], [data-copy]');
-            if (copyBtn) {
-                const link = copyBtn.getAttribute('data-copy');
-                copyBtn.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                copyBtn.click();
-                if (link && link.trim() && link.includes('instagram.com')) {
-                    return { status: "found_link", link: link.trim() };
+            // Check for unwanted task types (Like on Instagram, Comment on Instagram, etc.)
+            const tkHeader = document.querySelector('.tk-h, [class*="tk-h"]');
+            const modalH2 = document.querySelector('.tk-h h2, h2, h1');
+            const h2Text = modalH2 ? (modalH2.innerText || modalH2.textContent || '').trim().toLowerCase() : '';
+            const headerText = tkHeader ? (tkHeader.innerText || tkHeader.textContent || '').trim().toLowerCase() : '';
+
+            const isUnwantedType = (txt) => {
+                if (!txt) return false;
+                // Pastikan mencocokkan kata aksi task secara utuh (word boundary), bukan substring username seperti @sukardi atau @likeme
+                return /\b(like|likes|suka|sukai|menyukai|comment|comments|komentar|komentari|лайк|коммент)\b/i.test(txt);
+            };
+
+            // If active task modal is for Like or Comment: close it immediately and go back to feed!
+            const modalTitle = h2Text || headerText;
+            if (modalTitle && isUnwantedType(modalTitle)) {
+                const closeBtn = document.querySelector('button.xbtn[data-go="feed"], button[data-go="feed"], button.xbtn, [data-go="feed"], button[aria-label="Close"]');
+                if (closeBtn) {
+                    return { status: "skipped_unwanted_task", taskType: modalTitle, rect: prepClick(closeBtn) };
+                }
+            }
+
+            // 1. Cek tombol Next task (jika task lama sudah terverifikasi dan menunggu Next)
+            let nextBtn = document.querySelector('button[data-go="next"], [data-go="next"]');
+            if (!nextBtn) {
+                const btns = Array.from(document.querySelectorAll('button, .btn-p'));
+                nextBtn = btns.find(b => (b.innerText || '').toLowerCase().trim() === 'next');
+            }
+            if (nextBtn && nextBtn.offsetParent !== null && !nextBtn.disabled) {
+                return { status: "clicked_next_task", rect: prepClick(nextBtn) };
+            }
+
+            // 2. PRIORITAS UTAMA: Ambil tautan Instagram target agar worker membuka Instagram & FOLLOW DULU!
+            const allCopyBtns = Array.from(document.querySelectorAll('button[data-copy], [data-copy]'));
+            for (const btn of allCopyBtns) {
+                let link = (btn.getAttribute('data-copy') || '').trim();
+                if (link) {
+                    if (!link.includes('instagram.com') && !link.includes('http') && !link.includes(' ') && link.length > 1) {
+                        link = 'https://www.instagram.com/' + link.replace(/^@/, '');
+                    }
+                    if (link.includes('instagram.com')) {
+                        const cleanLink = link.toLowerCase();
+                        if (cleanLink.includes('/p/') || cleanLink.includes('/reel/') || cleanLink.includes('/tv/')) {
+                            const closeBtn = document.querySelector('button.xbtn[data-go="feed"], button[data-go="feed"], button.xbtn, [data-go="feed"], button[aria-label="Close"]');
+                            if (closeBtn) {
+                                return { status: "skipped_unwanted_task", taskType: "Post Link (Like/Comment)", rect: prepClick(closeBtn) };
+                            }
+                            return { status: "skipped_unwanted_task", taskType: "Post Link (Like/Comment)" };
+                        }
+                        if (btn.offsetParent !== null && !btn.disabled) {
+                            return { status: "found_link", link: link, rect: prepClick(btn) };
+                        }
+                        return { status: "found_link", link: link };
+                    }
                 }
             }
 
             const aTag = document.querySelector('a[href*="instagram.com"]');
             if (aTag && aTag.href) {
+                const cleanHref = aTag.href.toLowerCase();
+                // Reject post/reel links (Like or Comment tasks)
+                if (cleanHref.includes('/p/') || cleanHref.includes('/reel/') || cleanHref.includes('/tv/')) {
+                    const closeBtn = document.querySelector('button.xbtn[data-go="feed"], button[data-go="feed"], button.xbtn, [data-go="feed"], button[aria-label="Close"]');
+                    if (closeBtn) {
+                        return { status: "skipped_unwanted_task", taskType: "Post Link (Like/Comment)", rect: prepClick(closeBtn) };
+                    }
+                    return { status: "skipped_unwanted_task", taskType: "Post Link (Like/Comment)" };
+                }
                 return { status: "found_link", link: aTag.href };
             }
 
-            // Click Start button
+            // Fallback teks link di dalam modal (misal link tertulis di span / p / b)
+            const textLinks = Array.from(document.querySelectorAll('.tk-h, .tk-modal, .tk-box, [class*="modal"] b, [class*="modal"] span, [class*="modal"] p, [class*="modal"] a'));
+            for (const el of textLinks) {
+                const t = (el.innerText || el.textContent || '').trim();
+                if (t.includes('instagram.com/') && !t.includes(' ')) {
+                    const link = t.startsWith('http') ? t : 'https://' + t;
+                    const cleanLink = link.toLowerCase();
+                    if (!cleanLink.includes('/p/') && !cleanLink.includes('/reel/') && !cleanLink.includes('/tv/')) {
+                        return { status: "found_link", link: link };
+                    }
+                }
+            }
+
+            // 3. Klik tombol Start (jika task baru dibuka dan butuh klik Start)
             const startBtn = document.querySelector('button[data-go="start"], [data-go="start"]');
             if (startBtn && startBtn.offsetParent !== null && !startBtn.disabled) {
-                startBtn.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                startBtn.click();
-                return { status: "clicked_start", text: startBtn.innerText.trim() };
+                if (isUnwantedType(h2Text) || isUnwantedType(headerText)) {
+                    const closeBtn = document.querySelector('button.xbtn[data-go="feed"], button[data-go="feed"], button.xbtn, [data-go="feed"], button[aria-label="Close"]');
+                    if (closeBtn) {
+                        return { status: "skipped_unwanted_task", taskType: h2Text || headerText, rect: prepClick(closeBtn) };
+                    }
+                    return { status: "skipped_unwanted_task", taskType: h2Text || headerText };
+                }
+                return { status: "clicked_start", text: startBtn.innerText.trim(), rect: prepClick(startBtn) };
             }
 
-            // Click available task row
-            const rows = Array.from(document.querySelectorAll('button.trow, [data-coach="row"], [data-row]'));
-            const availableRow = rows.find(r => {
-                const t = (r.innerText || '').toLowerCase();
-                return t.includes('instagram') && !t.includes('paid') && !t.includes('on review');
-            }) || rows.find(r => {
-                const t = (r.innerText || '').toLowerCase();
-                return !t.includes('paid') && !t.includes('on review');
+            // 4. CADANGAN: Jika link tidak ditemukan sama sekali di modal, tetapi tombol Check my follow ada
+            let checkBtn = document.querySelector('button[data-go="apicheck"], [data-go="apicheck"]');
+            if (!checkBtn) {
+                const btns = Array.from(document.querySelectorAll('button, .btn-p'));
+                checkBtn = btns.find(b => {
+                    const t = (b.innerText || '').toLowerCase();
+                    return t.includes('check my follow') || t.includes('check again');
+                });
+            }
+            if (checkBtn && checkBtn.offsetParent !== null && !checkBtn.disabled) {
+                return { status: "clicked_check_my_follow", text: (checkBtn.innerText || checkBtn.textContent || '').trim(), rect: prepClick(checkBtn) };
+            }
+
+            // 5. PROTEKSI PENTING: Jika modal task sedang terbuka, JANGAN klik baris di latar belakang feed!
+            const isModalOpen = document.querySelector('.tk-h, .modal, .popup, .tk-modal, .tk-box, [class*="modal"], button.xbtn[data-go="feed"]');
+            if (isModalOpen && isModalOpen.offsetParent !== null) {
+                return { status: "waiting_modal", preview: "Modal task aktif sedang memuat..." };
+            }
+
+            // Click available task row (STRICTLY Follow tasks only, ignore Like and Comment)
+            let rows = Array.from(document.querySelectorAll(
+                '.trow, button.trow, a.trow, div.trow, [data-coach="row"], [data-row], [class*="trow"], [class*="task-row"], [class*="taskRow"]'
+            ));
+
+            // Fallback: Jika class .trow tidak ditemukan, cari elemen dengan teks "Follow on Instagram"
+            if (rows.length === 0) {
+                const textNodes = Array.from(document.querySelectorAll('button, a, div[role="button"], div, span, p, h3, h4'));
+                const followNodes = textNodes.filter(el => {
+                    const t = (el.innerText || el.textContent || '').trim().toLowerCase();
+                    return t === 'follow on instagram' || t.startsWith('follow on instagram');
+                });
+                rows = followNodes.map(el => {
+                    return el.closest('button, a, [role="button"], div[tabindex], [class*="row"], .trow') || el;
+                });
+            }
+
+            const getRowTitle = (el) => {
+                const titleEl = el.querySelector('h1, h2, h3, h4, .title, [class*="title"], b, strong');
+                if (titleEl) {
+                    return (titleEl.innerText || titleEl.textContent || '').trim().toLowerCase();
+                }
+                const full = (el.innerText || el.textContent || '').trim().toLowerCase();
+                return full.split('\n')[0] || full.substring(0, 40);
+            };
+
+            // STRICT: Hanya ambil row yang BENAR-BENAR merupakan task Follow
+            let availableRow = rows.find(r => {
+                const title = getRowTitle(r);
+                const full = (r.innerText || r.textContent || '').toLowerCase();
+                const isFollow = /\b(follow|ikuti|berlangganan|подпис)\b/i.test(title) || 
+                                 full.includes('follow on instagram') || 
+                                 full.includes('ikuti di instagram') ||
+                                 /\bfollow\b/i.test(full);
+                const isBad = isUnwantedType(title) || 
+                              isUnwantedType(full) || 
+                              full.includes('paid') || 
+                              full.includes('on review');
+                return isFollow && !isBad;
             });
 
-            if (availableRow && availableRow.offsetParent !== null) {
-                availableRow.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                availableRow.click();
-                return { status: "clicked_row", text: availableRow.innerText.trim() };
+            if (availableRow && isVisible(availableRow)) {
+                return {
+                    status: "clicked_row",
+                    text: (availableRow.innerText || availableRow.textContent || '').trim(),
+                    rect: prepClick(availableRow)
+                };
             }
 
-            return { status: "waiting" };
+            // Check if rows exist in feed but ALL of them are Like/Comment tasks
+            if (rows.length > 0 && !availableRow) {
+                return { status: "no_follow_tasks_available" };
+            }
+
+            return {
+                status: "waiting",
+                url: curUrl,
+                title: curTitle,
+                preview: cleanText.substring(0, 100)
+            };
         })()
         "#;
 
@@ -510,8 +1077,19 @@ impl SocialAutomation {
             let status = res.get("status").and_then(Value::as_str).unwrap_or("waiting");
 
             match status {
+                "not_logged_in" => {
+                    let page_url = res.get("url").and_then(Value::as_str).unwrap_or("");
+                    anyhow::bail!("NOT_LOGGED_IN: PR.Social belum login / mengarah ke '{page_url}'.");
+                }
+                "cloudflare_challenge" => {
+                    let page_title = res.get("title").and_then(Value::as_str).unwrap_or("");
+                    anyhow::bail!("CLOUDFLARE_CHALLENGE: Terdeteksi proteksi Cloudflare / Bot Challenge di PR.Social ('{page_title}'). IP server diblokir oleh PR.Social.");
+                }
                 "found_link" => {
                     if let Some(link) = res.get("link").and_then(Value::as_str) {
+                        if res.get("rect").is_some() {
+                            let _ = self.click_pr_rect_or_fallback(&res).await;
+                        }
                         return Ok(link.to_string());
                     }
                 }
@@ -522,54 +1100,97 @@ impl SocialAutomation {
                     anyhow::bail!("ACCOUNT_NOT_FOUND: We cannot find your Instagram account");
                 }
                 "no_tasks_right_now" => {
-                    println!("[Worker #{wid}] ⚡ [PR.Social] Tidak ada task ('No tasks on Instagram right now'). Langsung reload instan!");
+                    crate::tui::worker_log(wid, "Tidak ada task tersedia, reload feed...");
                     let _ = self.pr_browser.navigate("https://www.pr.social/tasks").await;
-                    tokio::time::sleep(Duration::from_millis(if self.fast_mode { 250 } else { 800 })).await;
+                    self.ensure_background_zorder();
+                    tokio::time::sleep(Duration::from_millis(if self.fast_mode { 150 } else { 600 })).await;
                     continue;
                 }
                 "clicked_open_that_task" => {
-                    println!("[Worker #{wid}] ⚠️ [PR.Social] Terdeteksi 'You have another task in progress'!");
-                    println!("[Worker #{wid}] 🔘 Menekan tombol 'Open that task'...");
-                    let wait = if self.fast_mode { 350 } else { 1000 };
+                    self.click_pr_rect_or_fallback(&res).await?;
+                    crate::tui::worker_log(wid, "Task aktif lain terdeteksi, klik Open that task...");
+                    let wait = if self.fast_mode { 800 } else { 1500 };
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                    continue;
+                }
+                "clicked_check_my_follow" => {
+                    self.click_pr_rect_or_fallback(&res).await?;
+                    let text = res.get("text").and_then(Value::as_str).unwrap_or("Check my follow");
+                    crate::tui::worker_log(wid, format!("Klik '{text}' pada task tertunda"));
+                    let wait = if self.fast_mode { 1200 } else { 2500 };
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                    continue;
+                }
+                "clicked_next_task" => {
+                    self.click_pr_rect_or_fallback(&res).await?;
+                    crate::tui::worker_log(wid, "Klik 'Next task' pada task tertunda");
+                    let wait = if self.fast_mode { 500 } else { 1200 };
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                    continue;
+                }
+                "waiting_modal" => {
+                    crate::tui::worker_log(wid, "Menunggu modal task termuat...");
+                    let wait = if self.fast_mode { 350 } else { 800 };
                     tokio::time::sleep(Duration::from_millis(wait)).await;
                     continue;
                 }
                 "detected_too_fast" => {
                     let pre_delay = rand::rng().random_range(1000..=1500_u64);
-                    println!("[Worker #{wid}] ⚠️ [PR.Social] Terdeteksi 'A little too fast'!");
-                    println!("[Worker #{wid}] Menunggu jeda {:.2}s (1.0-1.5s) sebelum menekan tombol...", pre_delay as f64 / 1000.0);
+                    crate::tui::worker_log(wid, format!("'A little too fast', jeda {:.1}s...", pre_delay as f64 / 1000.0));
                     tokio::time::sleep(Duration::from_millis(pre_delay)).await;
                     self.dismiss_too_fast_if_present().await;
                     continue;
                 }
                 "places_taken_clicked_next" => {
-                    println!("[Worker #{wid}] [PR.Social] 'All places taken' — skipping to next...");
+                    self.click_pr_rect_or_fallback(&res).await?;
+                    crate::tui::worker_log(wid, "Slot task habis, lanjut Next...");
                     tokio::time::sleep(Duration::from_millis(if self.fast_mode { 300 } else { 1200 })).await;
                 }
                 "places_taken_waiting_next" => {
-                    println!("[Worker #{wid}] [PR.Social] 'All places taken', menunggu Next...");
+                    crate::tui::worker_log(wid, "Slot habis, tunggu tombol Next...");
                     tokio::time::sleep(Duration::from_millis(if self.fast_mode { 200 } else { 500 })).await;
                 }
                 "clicked_start" => {
-                    println!("[Worker #{wid}] [PR.Social] Start diklik...");
+                    self.click_pr_rect_or_fallback(&res).await?;
+                    crate::tui::worker_log(wid, "Klik Start task...");
                     let wait = if self.fast_mode { 350 } else { rand::rng().random_range(1000..=2000_u64) };
                     tokio::time::sleep(Duration::from_millis(wait)).await;
                 }
                 "clicked_row" => {
-                    println!("[Worker #{wid}] [PR.Social] Task row diklik...");
+                    self.click_pr_rect_or_fallback(&res).await?;
+                    crate::tui::worker_log(wid, "Klik baris task...");
                     let wait = if self.fast_mode { 250 } else { rand::rng().random_range(800..=1500_u64) };
                     tokio::time::sleep(Duration::from_millis(wait)).await;
+                }
+                "skipped_unwanted_task" => {
+                    if res.get("rect").is_some() {
+                        let _ = self.click_pr_rect_or_fallback(&res).await;
+                    }
+                    let task_type = res.get("taskType").and_then(Value::as_str).unwrap_or("Like/Comment");
+                    crate::tui::worker_log(wid, format!("Lewati task non-follow ({task_type})"));
+                    let _ = self.pr_browser.navigate("https://www.pr.social/tasks").await;
+                    self.ensure_background_zorder();
+                    tokio::time::sleep(Duration::from_millis(if self.fast_mode { 150 } else { 500 })).await;
+                    continue;
+                }
+                "no_follow_tasks_available" => {
+                    crate::tui::worker_log(wid, "Hanya ada Like/Comment, reload feed...");
+                    let _ = self.pr_browser.navigate("https://www.pr.social/tasks").await;
+                    self.ensure_background_zorder();
+                    tokio::time::sleep(Duration::from_millis(if self.fast_mode { 150 } else { 600 })).await;
+                    continue;
                 }
                 _ => {
                     if self.check_account_not_found().await.unwrap_or(false) {
                         anyhow::bail!("ACCOUNT_NOT_FOUND: We cannot find your Instagram account");
                     }
                     if _attempt == 14 || _attempt == 28 {
-                        println!("[Worker #{wid}] ⚡ [PR.Social] Belum menemukan task setelah attempt ke-{_attempt}. Langsung reload instan...");
+                        crate::tui::worker_log(wid, format!("Belum ketemu task (#{_attempt}), reload..."));
                         let _ = self.pr_browser.navigate("https://www.pr.social/tasks").await;
-                        tokio::time::sleep(Duration::from_millis(if self.fast_mode { 300 } else { 1000 })).await;
+                        self.ensure_background_zorder();
+                        tokio::time::sleep(Duration::from_millis(if self.fast_mode { 150 } else { 500 })).await;
                     } else {
-                        tokio::time::sleep(Duration::from_millis(if self.fast_mode { 120 } else { 400 })).await;
+                        tokio::time::sleep(Duration::from_millis(if self.fast_mode { 100 } else { 300 })).await;
                     }
                 }
             }
@@ -586,17 +1207,17 @@ impl SocialAutomation {
         let browse_time = rand::rng().random_range(3000..=7000_u64);
         let scroll_back_ratio = rand::rng().random_range(0.6..=0.9_f64);
 
-        println!("[Worker #{wid}] [Instagram] Melihat-lihat profil ({:.1}s)...", browse_time as f64 / 1000.0);
+        crate::tui::worker_log(wid, format!("Melihat-lihat profil ({:.1}s)...", browse_time as f64 / 1000.0));
 
         if let Err(e) = input::human_scroll(&self.ig_browser, scroll_amount).await {
-            eprintln!("[Worker #{wid}] Scroll down warning: {e}");
+            crate::tui::worker_log(wid, format!("Scroll down warning: {e}"));
         }
 
         let midpoint_wait = rand::rng().random_range((browse_time / 2)..=browse_time);
         tokio::time::sleep(Duration::from_millis(midpoint_wait)).await;
 
         if let Err(e) = input::human_scroll(&self.ig_browser, -(scroll_amount * scroll_back_ratio)).await {
-            eprintln!("[Worker #{wid}] Scroll up warning: {e}");
+            crate::tui::worker_log(wid, format!("Scroll up warning: {e}"));
         }
 
         let remaining = browse_time.saturating_sub(midpoint_wait);
@@ -605,7 +1226,48 @@ impl SocialAutomation {
         }
     }
 
-    async fn click_instagram_follow(&self) -> Result<()> {
+    async fn is_ig_target_unavailable(&self) -> Result<bool> {
+        let res = self.ig_browser.evaluate(IG_TARGET_UNAVAILABLE_JS).await?;
+        Ok(res.as_bool().unwrap_or(false))
+    }
+
+    async fn finish_unavailable_target_task(&mut self, target_url: &str) -> Result<String> {
+        let wid = self.worker_id;
+        crate::tui::worker_log(
+            wid,
+            "Akun IG target tidak tersedia ('Sorry, this page isn't available') — kembali ke PR.Social & klik Check my follow...",
+        );
+        self.focus_tab(ActiveTab::PrSocial).await?;
+        let return_wait = if self.fast_mode { 400 } else { rand::rng().random_range(700..=1500_u64) };
+        tokio::time::sleep(Duration::from_millis(return_wait)).await;
+
+        self.click_check_my_follow().await?;
+        if !self.try_click_next_task(12).await? {
+            crate::tui::worker_log(
+                wid,
+                "Next task tidak muncul setelah Check my follow, kembali ke feed PR.Social...",
+            );
+            let _ = self.close_pr_task_modal_or_reload().await;
+        }
+        Ok(target_url.to_string())
+    }
+
+    async fn handle_post_follow_state(&self) -> Result<Option<FollowOutcome>> {
+        let wid = self.worker_id;
+        match self.inspect_instagram_state().await? {
+            IgPageState::Suspended(detail) => anyhow::bail!("INSTAGRAM_SUSPENDED: {detail}"),
+            IgPageState::Checkpoint(detail) => anyhow::bail!("INSTAGRAM_CHECKPOINT: {detail}"),
+            IgPageState::LoginRequired(detail) => anyhow::bail!("INSTAGRAM_LOGIN_REQUIRED: {detail}"),
+            IgPageState::ActionRestricted(detail) => {
+                crate::tui::worker_log(wid, format!("Peringatan IG saat follow ({detail}) — abaikan (bukan checkpoint), lanjut Check my follow"));
+                let _ = self.dismiss_ig_restriction_dialog().await;
+                Ok(Some(FollowOutcome::ActionRestricted))
+            }
+            IgPageState::Healthy | IgPageState::Loading => Ok(None),
+        }
+    }
+
+    async fn click_instagram_follow(&self) -> Result<FollowOutcome> {
         let wid = self.worker_id;
 
         let find_and_click_script = r#"
@@ -653,7 +1315,7 @@ impl SocialAutomation {
         })()
         "#;
 
-        println!("[Worker #{wid}] [Instagram] Mencari tombol Follow...");
+        crate::tui::worker_log(wid, "Mencari tombol Follow di Instagram...");
         let max_attempts = if self.fast_mode { 12 } else { 18 };
 
         for _attempt in 1..=max_attempts {
@@ -663,8 +1325,8 @@ impl SocialAutomation {
             match action {
                 "already_followed" => {
                     let text = res.get("text").and_then(Value::as_str).unwrap_or("Following");
-                    println!("[Worker #{wid}] [Instagram] Akun sudah di-follow ({text}). Skip.");
-                    return Ok(());
+                    crate::tui::worker_log(wid, format!("Akun sudah di-follow ({text})"));
+                    return Ok(FollowOutcome::Followed);
                 }
                 "found" => {
                     let btn_text = res.get("text").and_then(Value::as_str).unwrap_or("Follow");
@@ -674,11 +1336,9 @@ impl SocialAutomation {
                         let rw = rect["width"].as_f64().unwrap_or(80.0);
                         let rh = rect["height"].as_f64().unwrap_or(30.0);
 
-                        println!("[Worker #{wid}] [Instagram] Tombol '{btn_text}' ditemukan pada koordinat ({:.0}, {:.0}). Mengklik via Hardware CDP...", rx, ry);
                         input::fast_cdp_click(&self.ig_browser, rx, ry, rw, rh).await?;
-                        println!("[Worker #{wid}] [Instagram] Tombol '{btn_text}' berhasil diklik!");
+                        crate::tui::worker_log(wid, format!("Tombol '{btn_text}' diklik"));
                     } else {
-                        // Fallback JS click langsung jika rect tidak terbaca
                         self.ig_browser.evaluate(r#"
                             (() => {
                                 const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
@@ -689,10 +1349,9 @@ impl SocialAutomation {
                                 if (b) b.click();
                             })()
                         "#).await?;
-                        println!("[Worker #{wid}] [Instagram] Tombol '{btn_text}' diklik (fallback JS)!");
+                        crate::tui::worker_log(wid, format!("Tombol '{btn_text}' diklik (fallback JS)"));
                     }
 
-                    // Verifikasi apakah tombol berubah status (Following / Requested / Mengikuti)
                     tokio::time::sleep(Duration::from_millis(if self.fast_mode { 600 } else { 1200 })).await;
                     let verify_script = r#"
                     (() => {
@@ -705,10 +1364,12 @@ impl SocialAutomation {
                     "#;
                     if let Ok(verified) = self.ig_browser.evaluate(verify_script).await {
                         if verified.as_bool() == Some(true) {
-                            println!("[Worker #{wid}] ✅ [Instagram] Terverifikasi: Status akun berubah menjadi 'Following'!");
-                            return Ok(());
+                            crate::tui::worker_log(wid, "Follow terverifikasi ('Following')");
+                            return Ok(FollowOutcome::Followed);
                         } else {
-                            // Coba cadangan klik langsung jika status belum berubah
+                            if let Some(outcome) = self.handle_post_follow_state().await? {
+                                return Ok(outcome);
+                            }
                             let _ = self.ig_browser.evaluate(r#"
                                 (() => {
                                     const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
@@ -719,22 +1380,31 @@ impl SocialAutomation {
                                     if (b) b.click();
                                 })()
                             "#).await;
-                            println!("[Worker #{wid}] 🔄 [Instagram] Mencoba klik cadangan untuk memastikan tombol tertekan...");
+                            crate::tui::worker_log(wid, "Klik ulang cadangan tombol Follow...");
                             tokio::time::sleep(Duration::from_millis(500)).await;
-                            return Ok(());
+                            if let Some(outcome) = self.handle_post_follow_state().await? {
+                                return Ok(outcome);
+                            }
+                            return Ok(FollowOutcome::Followed);
                         }
                     }
 
-                    return Ok(());
+                    return Ok(FollowOutcome::Followed);
                 }
                 _ => {
+                    if let Some(outcome) = self.handle_post_follow_state().await? {
+                        return Ok(outcome);
+                    }
+                    if self.is_ig_target_unavailable().await.unwrap_or(false) {
+                        return Ok(FollowOutcome::TargetUnavailable);
+                    }
                     tokio::time::sleep(Duration::from_millis(if self.fast_mode { 250 } else { 500 })).await;
                 }
             }
         }
 
-        eprintln!("[Worker #{wid}] ⚠️ [Instagram] Tombol Follow tidak ditemukan setelah {} percobaan.", max_attempts);
-        Ok(())
+        crate::tui::worker_log(wid, format!("Tombol Follow tidak ditemukan ({max_attempts}x)"));
+        anyhow::bail!("FOLLOW_BUTTON_NOT_FOUND: Tombol Follow tidak ditemukan di halaman Instagram target setelah {max_attempts} percobaan.");
     }
 
     pub async fn dismiss_too_fast_if_present(&self) -> bool {
@@ -755,13 +1425,13 @@ impl SocialAutomation {
         if let Ok(res) = self.pr_browser.evaluate(check_script).await {
             if res.get("detected").and_then(Value::as_bool) == Some(true) {
                 let pre_delay = rand::rng().random_range(1000..=1500_u64);
-                println!("[Worker #{wid}] ⚠️ [PR.Social] Terdeteksi peringatan 'A little too fast'!");
-                println!("[Worker #{wid}] Menunggu jeda {:.2}s (1.0-1.5s) sebelum menekan 'Check again'...", pre_delay as f64 / 1000.0);
+                crate::tui::worker_log(wid, format!("'A little too fast', jeda {:.1}s sebelum Check again", pre_delay as f64 / 1000.0));
                 tokio::time::sleep(Duration::from_millis(pre_delay)).await;
 
                 // 2. Klik tombol "Check again" (<button class="btn-p" data-go="apicheck">) setelah jeda 1.0-1.5 detik
                 let click_script = r#"
                 (() => {
+                    document.querySelectorAll('[data-pr-click-target]').forEach(e => e.removeAttribute('data-pr-click-target'));
                     // Prioritas 1: Cari tombol spesifik PR.Social <button class="btn-p" data-go="apicheck">Check again</button>
                     let targetBtn = document.querySelector('button[data-go="apicheck"], [data-go="apicheck"]');
                     if (!targetBtn) {
@@ -782,9 +1452,14 @@ impl SocialAutomation {
                     }
 
                     if (targetBtn && targetBtn.offsetParent !== null && !targetBtn.disabled) {
-                        targetBtn.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                        targetBtn.click();
-                        return { clicked: true, text: (targetBtn.innerText || targetBtn.textContent || '').trim() };
+                        targetBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
+                        targetBtn.setAttribute('data-pr-click-target', '1');
+                        const r = targetBtn.getBoundingClientRect();
+                        return {
+                            clicked: true,
+                            text: (targetBtn.innerText || targetBtn.textContent || '').trim(),
+                            rect: { x: r.x, y: r.y, width: r.width, height: r.height }
+                        };
                     }
                     return { clicked: false };
                 })()
@@ -792,8 +1467,9 @@ impl SocialAutomation {
 
                 if let Ok(click_res) = self.pr_browser.evaluate(click_script).await {
                     if click_res.get("clicked").and_then(Value::as_bool) == Some(true) {
+                        let _ = self.click_pr_rect_or_fallback(&click_res).await;
                         let text = click_res.get("text").and_then(Value::as_str).unwrap_or("Check again");
-                        println!("[Worker #{wid}] 🔘 Menekan tombol '{text}' (<button class=\"btn-p\" data-go=\"apicheck\">)!");
+                        crate::tui::worker_log(wid, format!("Klik '{text}'"));
                         tokio::time::sleep(Duration::from_millis(500)).await;
                         return true;
                     }
@@ -807,6 +1483,7 @@ impl SocialAutomation {
         let wid = self.worker_id;
         let script = r#"
         (() => {
+            document.querySelectorAll('[data-pr-click-target]').forEach(e => e.removeAttribute('data-pr-click-target'));
             // Jika tombol Next task sudah muncul, berarti follow sudah terverifikasi!
             let nextBtn = document.querySelector('button[data-go="next"], [data-go="next"]');
             if (nextBtn && nextBtn.offsetParent !== null && !nextBtn.disabled) {
@@ -819,10 +1496,15 @@ impl SocialAutomation {
                 checkBtn = btns.find(b => (b.innerText || '').toLowerCase().includes('check'));
             }
             if (checkBtn) {
-                checkBtn.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                checkBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
                 if (!checkBtn.disabled) {
-                    checkBtn.click();
-                    return { clicked: true, text: checkBtn.innerText.trim() };
+                    checkBtn.setAttribute('data-pr-click-target', '1');
+                    const r = checkBtn.getBoundingClientRect();
+                    return {
+                        clicked: true,
+                        text: checkBtn.innerText.trim(),
+                        rect: { x: r.x, y: r.y, width: r.width, height: r.height }
+                    };
                 }
                 return { clicked: false, disabled: true };
             }
@@ -830,14 +1512,13 @@ impl SocialAutomation {
         })()
         "#;
 
-        println!("[Worker #{wid}] [PR.Social] Klik 'Check my follow'...");
+        crate::tui::worker_log(wid, "Klik 'Check my follow'...");
         let max_attempts = if self.fast_mode { 8 } else { 12 };
         for attempt in 1..=max_attempts {
             if self.check_account_not_found().await.unwrap_or(false) {
                 anyhow::bail!("ACCOUNT_NOT_FOUND: We cannot find your Instagram account");
             }
             if self.dismiss_too_fast_if_present().await {
-                // Tombol "Check again" sudah diklik dengan jeda 1.0-1.5s
                 let verify_wait = if self.fast_mode { 800 } else { rand::rng().random_range(2500..=4000_u64) };
                 tokio::time::sleep(Duration::from_millis(verify_wait)).await;
                 return Ok(());
@@ -845,8 +1526,11 @@ impl SocialAutomation {
 
             let res = self.pr_browser.evaluate(script).await?;
             if res.get("clicked").and_then(Value::as_bool) == Some(true) {
+                if res.get("rect").is_some() {
+                    self.click_pr_rect_or_fallback(&res).await?;
+                }
                 let btn_text = res.get("text").and_then(Value::as_str).unwrap_or("Check");
-                println!("[Worker #{wid}] [PR.Social] Tombol '{btn_text}' diklik.");
+                crate::tui::worker_log(wid, format!("Tombol '{btn_text}' diklik"));
                 let verify_wait = if self.fast_mode { 800 } else { rand::rng().random_range(2500..=4000_u64) };
                 tokio::time::sleep(Duration::from_millis(verify_wait)).await;
                 return Ok(());
@@ -857,38 +1541,76 @@ impl SocialAutomation {
         anyhow::bail!("[Worker #{wid}] Gagal klik 'Check my follow'")
     }
 
-    async fn click_next_task(&self) -> Result<()> {
+    async fn try_click_next_task(&self, max_attempts: usize) -> Result<bool> {
         let wid = self.worker_id;
         let script = r#"
         (() => {
+            document.querySelectorAll('[data-pr-click-target]').forEach(e => e.removeAttribute('data-pr-click-target'));
             let nextBtn = document.querySelector('button[data-go="next"], [data-go="next"]');
             if (!nextBtn) {
                 const btns = Array.from(document.querySelectorAll('button, .btn-p'));
                 nextBtn = btns.find(b => (b.innerText || '').toLowerCase().includes('next'));
             }
             if (nextBtn && nextBtn.offsetParent !== null && !nextBtn.disabled) {
-                nextBtn.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                nextBtn.click();
-                return { clicked: true, text: nextBtn.innerText.trim() };
+                nextBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
+                nextBtn.setAttribute('data-pr-click-target', '1');
+                const r = nextBtn.getBoundingClientRect();
+                return {
+                    clicked: true,
+                    text: nextBtn.innerText.trim(),
+                    rect: { x: r.x, y: r.y, width: r.width, height: r.height }
+                };
             }
             return { clicked: false };
         })()
         "#;
 
-        println!("[Worker #{wid}] [PR.Social] Menunggu 'Next task'...");
-        for _attempt in 1..=25 {
+        crate::tui::worker_log(wid, "Menunggu 'Next task'...");
+        for _attempt in 1..=max_attempts {
             if self.check_account_not_found().await.unwrap_or(false) {
                 anyhow::bail!("ACCOUNT_NOT_FOUND: We cannot find your Instagram account");
             }
             self.dismiss_too_fast_if_present().await;
             let res = self.pr_browser.evaluate(script).await?;
             if res.get("clicked").and_then(Value::as_bool) == Some(true) {
-                println!("[Worker #{wid}] [PR.Social] 'Next task' diklik!");
-                return Ok(());
+                self.click_pr_rect_or_fallback(&res).await?;
+                crate::tui::worker_log(wid, "'Next task' diklik");
+                return Ok(true);
             }
             tokio::time::sleep(Duration::from_millis(if self.fast_mode { 150 } else { 600 })).await;
         }
+        Ok(false)
+    }
 
+    async fn close_pr_task_modal_or_reload(&self) -> Result<()> {
+        if let Ok(res) = self.pr_browser.evaluate(r#"
+            (() => {
+                document.querySelectorAll('[data-pr-click-target]').forEach(e => e.removeAttribute('data-pr-click-target'));
+                const closeBtn = document.querySelector('button.xbtn[data-go="feed"], button[data-go="feed"], button.xbtn, [data-go="feed"], button[aria-label="Close"]');
+                if (closeBtn && closeBtn.offsetParent !== null) {
+                    closeBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
+                    closeBtn.setAttribute('data-pr-click-target', '1');
+                    const r = closeBtn.getBoundingClientRect();
+                    return { clicked: true, rect: { x: r.x, y: r.y, width: r.width, height: r.height } };
+                }
+                return { clicked: false };
+            })()
+        "#).await {
+            if res.get("clicked").and_then(Value::as_bool) == Some(true) {
+                let _ = self.click_pr_rect_or_fallback(&res).await;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let _ = self.pr_browser.navigate("https://www.pr.social/tasks").await;
+        self.ensure_background_zorder();
+        Ok(())
+    }
+
+    async fn click_next_task(&self) -> Result<()> {
+        let wid = self.worker_id;
+        if self.try_click_next_task(45).await? {
+            return Ok(());
+        }
         anyhow::bail!("[Worker #{wid}] Timed out menunggu 'Next task'")
     }
 
@@ -941,31 +1663,40 @@ impl SocialAutomation {
         Ok(parsed)
     }
 
-    pub async fn check_safety_break(&self) -> Result<bool> {
-        let details = self.check_safety_break_details().await?;
-        Ok(details.detected)
+    pub async fn check_pr_not_logged_in(&self) -> Result<bool> {
+        let res = self.pr_browser.evaluate(r#"
+            (() => {
+                const u = (location.href || '').toLowerCase();
+                return u.includes('/login') || u.includes('/auth') || u.includes('/signin');
+            })()
+        "#).await?;
+        Ok(res.as_bool().unwrap_or(false))
     }
 
     pub async fn check_account_not_found(&self) -> Result<bool> {
         let script = r#"
         (() => {
-            const rawHtml = (document.body ? document.body.innerHTML : '').toLowerCase();
-            const rawText = (document.body ? (document.body.innerText || document.body.textContent || '') : '').toLowerCase();
-            const cleanText = rawText.replace(/\s+/g, ' ');
+            const isVisible = (el) => {
+                if (!el) return false;
+                const rect = el.getBoundingClientRect();
+                return el.offsetParent !== null || (rect.width > 0 && rect.height > 0);
+            };
 
-            if (rawHtml.includes('cannot find your instagram') ||
-                rawHtml.includes('cannot find your account') ||
-                cleanText.includes('cannot find your instagram') ||
-                cleanText.includes('cannot find your account') ||
-                /(?:we )?can(?:not|\'t| not) find (?:your )?instagram/i.test(cleanText) ||
-                /cannot find (?:your )?instagram/i.test(rawHtml)) {
-                return true;
-            }
+            const targets = Array.from(document.querySelectorAll(
+                'b, strong, .alert, .note, .warn, .popup, .modal, [class*="error"], [class*="alert"], p, div, span, h2, h3'
+            ));
 
-            const targets = Array.from(document.querySelectorAll('b, strong, .alert, .note, .warn, .popup, .modal, [class*="error"], [class*="alert"]'));
             return targets.some(el => {
-                const t = (el.innerText || el.textContent || '').toLowerCase().replace(/\s+/g, ' ');
-                return t.includes('cannot find your instagram') || t.includes('cannot find your account');
+                if (!isVisible(el)) return false;
+                const t = (el.innerText || '').toLowerCase().replace(/\s+/g, ' ');
+                return t.includes('cannot find your instagram') ||
+                       t.includes('cannot find your account') ||
+                       t.includes("can't find your instagram") ||
+                       t.includes("can't find your account") ||
+                       t.includes("couldn't find your instagram") ||
+                       t.includes("couldn't find your account") ||
+                       t.includes('could not find your instagram') ||
+                       t.includes('could not find your account');
             });
         })()
         "#;
@@ -973,45 +1704,112 @@ impl SocialAutomation {
         Ok(res.as_bool().unwrap_or(false))
     }
 
-    pub async fn check_instagram_checkpoint(&self) -> Result<bool> {
+    pub async fn inspect_instagram_state(&self) -> Result<IgPageState> {
+        let res = self.ig_browser.evaluate(IG_HEALTH_CHECK_JS).await?;
+        let state = parse_ig_state_value(&res);
+        if matches!(state, IgPageState::Loading) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if let Ok(retry_res) = self.ig_browser.evaluate(IG_HEALTH_CHECK_JS).await {
+                return Ok(parse_ig_state_value(&retry_res));
+            }
+        }
+        Ok(state)
+    }
+
+    /// Memeriksa kesehatan akun sendiri pada tab IG; bila tab masih berada di halaman profil target,
+    /// verifikasi ulang di beranda `instagram.com` agar halaman target yang error tidak dianggap checkpoint akun sendiri.
+    pub async fn inspect_instagram_account_health(&self) -> IgPageState {
+        let first = self.inspect_instagram_state().await.unwrap_or(IgPageState::Healthy);
+        match first {
+            IgPageState::Checkpoint(_) | IgPageState::Suspended(_) | IgPageState::LoginRequired(_) => first,
+            _ => {
+                // Pastikan tidak terjebak di halaman profil target yang error saat startup.
+                let cur_path = self
+                    .ig_browser
+                    .evaluate("location.pathname || '/'")
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_str().map(|s| s.to_string()))
+                    .unwrap_or_else(|| "/".into());
+                if cur_path != "/" && !cur_path.is_empty() {
+                    let _ = self.ig_browser.navigate("https://www.instagram.com/").await;
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    return self.inspect_instagram_state().await.unwrap_or(IgPageState::Healthy);
+                }
+                first
+            }
+        }
+    }
+
+    async fn dismiss_ig_restriction_dialog(&self) -> Result<bool> {
         let script = r#"
         (() => {
-            const url = (location.href || '').toLowerCase();
-            if (url.includes('/challenge/') || 
-                url.includes('/two_factor') || 
-                url.includes('/suspended') || 
-                url.includes('/checkpoint/')) {
-                return true;
+            const containers = Array.from(document.querySelectorAll('._a9-v, [role="dialog"], [role="alertdialog"]'));
+            for (const c of containers) {
+                const btns = Array.from(c.querySelectorAll('button, [role="button"]'));
+                const okBtn = btns.find(b => {
+                    const t = (b.innerText || b.textContent || '').trim().toLowerCase();
+                    return t === 'ok' || t === 'oke' || t === 'close' || t === 'tutup';
+                });
+                if (okBtn) {
+                    okBtn.click();
+                    return true;
+                }
             }
-
-            const html = (document.body ? document.body.innerHTML : '').toLowerCase();
-            const text = (document.body ? (document.body.innerText || document.body.textContent || '') : '').toLowerCase();
-
-            return html.includes('suspicious activity') ||
-                   html.includes('help us confirm that you own this account') ||
-                   html.includes('confirm it\'s you') ||
-                   html.includes('we noticed unusual activity') ||
-                   html.includes('checkpoint_required') ||
-                   html.includes('challenge_required') ||
-                   html.includes('enter the 6-digit code') ||
-                   html.includes('we limit how often you can do certain things') ||
-                   text.includes('suspicious activity') ||
-                   text.includes('confirm that you own this account') ||
-                   text.includes('we noticed unusual activity') ||
-                   text.includes('we limit how often');
+            return false;
         })()
         "#;
         let res = self.ig_browser.evaluate(script).await?;
         Ok(res.as_bool().unwrap_or(false))
     }
 
+    pub async fn fetch_ig_username(ig_browser: &Browser) -> Option<String> {
+        let script = r#"
+        (() => {
+            const img = document.querySelector('nav img[alt*="profile picture"], [role="navigation"] img[alt*="profile picture"], header img');
+            if (img && img.alt) {
+                const m = img.alt.match(/(.+?)'s profile picture/i) || img.alt.match(/foto profil (.+)/i);
+                if (m) return m[1].trim();
+            }
+            const links = Array.from(document.querySelectorAll('a[href^="/"]'));
+            for (const a of links) {
+                const href = a.getAttribute('href') || '';
+                if (href.length > 2 && !['/explore', '/reels', '/direct', '/stories', '/your_activity'].some(x => href.startsWith(x))) {
+                    if (a.querySelector('svg[aria-label="Profile"], svg[aria-label="Profil"], img')) {
+                        return href.replace(/\//g, '').trim();
+                    }
+                }
+            }
+            return "";
+        })()
+        "#;
+        if let Ok(val) = ig_browser.evaluate(script).await {
+            if let Some(s) = val.as_str() {
+                if !s.is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+        }
+        None
+    }
+
     async fn click_next_task_js(&self) -> Result<()> {
-        self.pr_browser.evaluate(r#"
+        let res = self.pr_browser.evaluate(r#"
             (() => {
+                document.querySelectorAll('[data-pr-click-target]').forEach(e => e.removeAttribute('data-pr-click-target'));
                 const btn = document.querySelector('button[data-go="next"], [data-go="next"]');
-                if (btn && !btn.disabled) btn.click();
+                if (btn && btn.offsetParent !== null && !btn.disabled) {
+                    btn.scrollIntoView({ behavior: 'instant', block: 'center' });
+                    btn.setAttribute('data-pr-click-target', '1');
+                    const r = btn.getBoundingClientRect();
+                    return { clicked: true, rect: { x: r.x, y: r.y, width: r.width, height: r.height } };
+                }
+                return { clicked: false };
             })()
         "#).await?;
+        if res.get("clicked").and_then(Value::as_bool) == Some(true) {
+            let _ = self.click_pr_rect_or_fallback(&res).await;
+        }
         Ok(())
     }
 }
@@ -1024,33 +1822,66 @@ pub async fn run_multi_workers(
     max_tasks: Option<usize>,
     session_limit: Option<usize>,
     fast_mode: bool,
+    background_mode: bool,
+    full_log: bool,
 ) -> Result<()> {
     let num_workers = endpoints.len();
-    println!("Memulai {} worker paralel (fast_mode: {})...", num_workers, fast_mode);
+    let worker_pairs: Vec<(usize, String)> = endpoints
+        .into_iter()
+        .enumerate()
+        .map(|(i, ep)| {
+            let port_parsed: usize = ep
+                .split(':')
+                .last()
+                .and_then(|p| p.trim_matches('/').parse().ok())
+                .unwrap_or(9222);
+            let worker_id = if port_parsed >= 9222 {
+                port_parsed - 9221
+            } else {
+                i + 1
+            };
+            (worker_id, ep)
+        })
+        .collect();
+
+    let mut init_rows = Vec::new();
+    for &(worker_id, _) in &worker_pairs {
+        let ig_name = crate::server::get_cached_account(worker_id)
+            .await
+            .map(|u| format!("@{u}"))
+            .unwrap_or_else(|| "-".into());
+        init_rows.push(crate::tui::WorkerRow {
+            batch_id: (worker_id.saturating_sub(1)) / 2 + 1,
+            worker_id,
+            replaced_from: None,
+            done: 0,
+            target: max_tasks.unwrap_or(0),
+            status: "STARTING".into(),
+            ig_status: ig_name,
+            last_log: "Menghubungkan...".into(),
+        });
+    }
+    let local_ip = crate::server::get_local_ip().unwrap_or_else(|| "127.0.0.1".into());
+    crate::tui::init(init_rows, format!("http://{local_ip}:8888"), full_log);
+    crate::tui::set_banner(format!("Menjalankan {num_workers} worker paralel (fast_mode: {fast_mode})"));
 
     let mut handles = Vec::new();
 
-    for (i, ep) in endpoints.into_iter().enumerate() {
-        // Derive real worker ID from debugging port (e.g. 9222 -> #1, 9224 -> #3, 9225 -> #4)
+    for (i, (worker_id, ep)) in worker_pairs.into_iter().enumerate() {
         let port_parsed: usize = ep.split(':').last()
             .and_then(|p| p.trim_matches('/').parse().ok())
             .unwrap_or(9222);
-        let worker_id = if port_parsed >= 9222 {
-            port_parsed - 9221
-        } else {
-            i + 1
-        };
         let initial_delay = if fast_mode { 0 } else { (i as u64) * 3 };
         let sl = session_limit;
 
         let handle = tokio::spawn(async move {
-            match SocialAutomation::connect(worker_id, &ep, min_delay_secs, max_delay_secs, initial_delay, fast_mode).await {
+            match SocialAutomation::connect(worker_id, &ep, min_delay_secs, max_delay_secs, initial_delay, fast_mode, background_mode).await {
                 Ok(mut runner) => {
                     let remaining_target = max_tasks;
                     loop {
                         match runner.run_loop(remaining_target, sl).await {
                             Ok(LoopResult::Completed(_)) => {
-                                println!("[Worker #{worker_id}] Target task tercapai. Selesai!");
+                                crate::tui::worker_log(worker_id, "Target task tercapai. Selesai!");
                                 break;
                             }
                             Ok(LoopResult::SafetyBreak(details)) => {
@@ -1060,18 +1891,14 @@ pub async fn run_multi_workers(
                                 }
                                 let jitter = rand::rng().random_range(60..=120_u64);
                                 let total_wait = remaining + jitter;
-                                println!("\n🛑 [Worker #{worker_id}] TERKENA TIMEOUT: 'A break to keep your accounts safe'!");
-                                println!("⏳ [Worker #{worker_id}] Durasi timeout: {} (sisa {} detik + jitter {} detik = total {:.1} menit).",
-                                    details.display_duration, remaining, jitter, total_wait as f64 / 60.0);
-                                println!("⏳ [Worker #{worker_id}] Worker menunggu hitung mundur sampai timeout selesai, lalu OTOMATIS LANJUT...");
+                                crate::tui::worker_log(worker_id, format!("Safety break {}, tunggu {:.1} menit", details.display_duration, total_wait as f64 / 60.0));
                                 countdown(worker_id, total_wait, 15).await;
-                                println!("⏳ [Worker #{worker_id}] Waktu timeout selesai! Me-reload halaman PR.Social dan melanjutkan task...\n");
 
-                                let _ = runner.pr_browser.bring_to_front().await;
+                                let _ = runner.focus_tab(ActiveTab::PrSocial).await;
                                 let _ = runner.pr_browser.navigate("https://www.pr.social/tasks").await;
+                                runner.ensure_background_zorder();
                                 tokio::time::sleep(Duration::from_millis(2000)).await;
 
-                                // Kurangi target jika ada batas max
                                 if let Some(target) = remaining_target {
                                     if target <= runner.worker_id {
                                         break;
@@ -1079,26 +1906,39 @@ pub async fn run_multi_workers(
                                 }
                             }
                             Ok(LoopResult::AccountNotFound(msg)) => {
-                                println!("\n❌ [Worker #{worker_id}] Berhenti permanen: {msg}. Menutup browser Worker #{worker_id}...");
+                                crate::tui::worker_log(worker_id, format!("Berhenti permanen: {msg}. Menutup browser..."));
                                 crate::batch_orchestrator::close_chrome_at_port(port_parsed as u16).await;
-                                println!("❌ [Worker #{worker_id}] Browser Worker #{worker_id} (Port {port_parsed}) telah ditutup.\n");
                                 break;
                             }
                             Ok(LoopResult::InstagramCheckpoint(msg)) => {
-                                println!("\n🛑 [Worker #{worker_id}] Berhenti: {msg}. Menutup browser Worker #{worker_id}...");
+                                crate::tui::worker_log(worker_id, format!("Berhenti (Checkpoint): {msg}. Menutup browser..."));
                                 crate::batch_orchestrator::close_chrome_at_port(port_parsed as u16).await;
-                                println!("🛑 [Worker #{worker_id}] Browser Worker #{worker_id} (Port {port_parsed}) telah ditutup.\n");
+                                break;
+                            }
+                            Ok(LoopResult::InstagramSuspended(msg)) => {
+                                crate::tui::worker_log(worker_id, format!("Berhenti (Suspended): {msg}. Menutup browser..."));
+                                crate::batch_orchestrator::close_chrome_at_port(port_parsed as u16).await;
+                                break;
+                            }
+                            Ok(LoopResult::InstagramLoginRequired(msg)) => {
+                                crate::tui::worker_log(worker_id, format!("Berhenti (Perlu Login IG): {msg}. Menutup browser..."));
+                                crate::batch_orchestrator::close_chrome_at_port(port_parsed as u16).await;
+                                break;
+                            }
+                            Ok(LoopResult::NotLoggedIn(msg)) => {
+                                crate::tui::worker_log(worker_id, format!("Dimatikan otomatis: {msg}"));
                                 break;
                             }
                             Err(e) => {
-                                eprintln!("[Worker #{worker_id}] Error: {e:#}");
+                                crate::tui::worker_log(worker_id, format!("Error: {e:#}"));
                                 break;
                             }
                         }
                     }
                 }
                 Err(e) => {
-                    eprintln!("[Worker #{worker_id}] Gagal terhubung ke {ep}: {e:#}");
+                    crate::tui::update_worker(worker_id, None, Some("ERROR"), None, Some(&format!("Gagal terhubung: {e:#}")));
+                    crate::tui::worker_log(worker_id, format!("Gagal terhubung ke {ep}: {e:#}"));
                 }
             }
         });
@@ -1107,8 +1947,18 @@ pub async fn run_multi_workers(
     }
 
     futures_util::future::join_all(handles).await;
-    println!("Semua worker selesai.");
+    crate::tui::set_banner("Semua worker selesai.");
     Ok(())
+}
+
+fn short_ig_target(url: &str) -> String {
+    let trimmed = url.trim_end_matches('/');
+    if let Some(last) = trimmed.rsplit('/').next() {
+        if !last.is_empty() && !last.contains("instagram.com") {
+            return format!("@{}", last.trim_start_matches('@'));
+        }
+    }
+    url.to_string()
 }
 
 fn weighted_delay(min: u64, max: u64) -> u64 {
@@ -1122,9 +1972,350 @@ fn weighted_delay(min: u64, max: u64) -> u64 {
 
 async fn countdown(wid: usize, total_secs: u64, print_interval: u64) {
     for remaining in (1..=total_secs).rev() {
-        if remaining % print_interval == 0 || remaining <= 5 {
+        let mins = remaining / 60;
+        let secs = remaining % 60;
+        crate::tui::update_worker(wid, None, Some(&format!("WAIT {:02}m{:02}s", mins, secs)), None, Some("Menunggu cooldown..."));
+        if crate::tui::is_full_log() && (remaining % print_interval == 0 || remaining <= 5) {
             println!("  [Worker #{wid}] Countdown: {remaining}s ...");
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+pub const IG_TARGET_UNAVAILABLE_JS: &str = r#"
+(() => {
+    const isVisible = (el) => {
+        if (!el) return false;
+        const rect = el.getBoundingClientRect();
+        return el.offsetParent !== null || (rect.width > 0 && rect.height > 0);
+    };
+
+    const hasFollowOrFollowedBtn = Array.from(document.querySelectorAll('button, [role="button"]')).some(b => {
+        if (!isVisible(b)) return false;
+        const t = (b.innerText || b.textContent || '').trim().toLowerCase();
+        return t === 'follow' || t === 'follow back' || t === 'following' || t === 'requested' ||
+               t === 'ikuti' || t === 'ikuti balik' || t === 'mengikuti' || t === 'diminta';
+    });
+    if (hasFollowOrFollowedBtn) {
+        return false;
+    }
+
+    const bodyText = (document.body ? (document.body.innerText || '') : '').toLowerCase().replace(/\s+/g, ' ').trim();
+    return (
+        bodyText.includes("sorry, this page isn't available") ||
+        bodyText.includes("sorry this page isn't available") ||
+        bodyText.includes("this page isn't available") ||
+        bodyText.includes('the link you followed may be broken') ||
+        bodyText.includes('the page may have been removed') ||
+        bodyText.includes('maaf, halaman ini tidak tersedia') ||
+        bodyText.includes('halaman ini tidak tersedia') ||
+        bodyText.includes('tautan yang anda ikuti mungkin rusak') ||
+        bodyText.includes('halaman mungkin telah dihapus') ||
+        bodyText.includes("profile isn't available") ||
+        bodyText.includes('profil ini tidak tersedia')
+    );
+})()
+"#;
+
+pub const IG_HEALTH_CHECK_JS: &str = r#"
+(() => {
+    const href = (location.href || '').toLowerCase();
+    const path = (location.pathname || '').toLowerCase();
+    const ready = document.readyState || '';
+    const isSuspendedPath = path.startsWith('/accounts/suspended') || path.startsWith('/accounts/disabled');
+
+    const isVisible = (el) => {
+        if (!el) return false;
+        const rect = el.getBoundingClientRect();
+        return el.offsetParent !== null || (rect.width > 0 && rect.height > 0);
+    };
+
+    // 1. Human Verification Checkpoint / Challenge / Two-factor URL checks
+    if (
+        path.startsWith('/challenge') ||
+        path.startsWith('/checkpoint') ||
+        path.startsWith('/accounts/login/two_factor') ||
+        path.startsWith('/two_factor') ||
+        path.startsWith('/accounts/confirm_email') ||
+        href.includes('/challenge/') ||
+        href.includes('/checkpoint/') ||
+        href.includes('accountscenter.instagram.com')
+    ) {
+        return { state: 'checkpoint', detail: 'URL diarahkan ke ' + path };
+    }
+
+    // 2. Login page check
+    if (path.startsWith('/accounts/login')) {
+        return { state: 'login_required', detail: 'Halaman login Instagram terbuka' };
+    }
+
+    if (ready === 'loading') {
+        return { state: 'loading', detail: 'Halaman sedang memuat' };
+    }
+
+    const bodyText = (document.body ? (document.body.innerText || '') : '').toLowerCase().replace(/\s+/g, ' ').trim();
+
+    // On /accounts/suspended or /accounts/disabled, wait briefly if React SPA hasn't hydrated yet
+    if (isSuspendedPath && bodyText.length < 15) {
+        const anyInputOrFrame = Array.from(document.querySelectorAll('input, button, iframe')).some(isVisible);
+        if (!anyInputOrFrame) {
+            return { state: 'loading', detail: 'Menunggu HTML halaman ' + path + ' selesai dimuat' };
+        }
+    }
+
+    // 3. Visible security/challenge inputs (OTP / Email / SMS verification) & Captcha widgets
+    const secInput = Array.from(document.querySelectorAll(
+        'form input[name="security_code"], form input[name="verificationCode"], input[autocomplete="one-time-code"], input[name="confirmationCode"], #checkpointSubmitButton'
+    )).find(isVisible);
+    if (secInput) {
+        return { state: 'checkpoint', detail: 'Terdeteksi form input kode verifikasi keamanan' };
+    }
+
+    if (isSuspendedPath || href.includes('__coig_ufac')) {
+        const ufacInput = Array.from(document.querySelectorAll(
+            'input[name="email"], input[name="phone_number"], input[type="tel"], input[type="email"], input[name="code"]'
+        )).find(isVisible);
+        if (ufacInput) {
+            return { state: 'checkpoint', detail: 'Terdeteksi form input verifikasi pada ' + path };
+        }
+    }
+
+    const hasCaptcha = Array.from(document.querySelectorAll(
+        'iframe[src*="captcha"], iframe[src*="recaptcha"], iframe[src*="arkose"], iframe[src*="hcaptcha"], [data-testid*="captcha"], [id*="captcha"], [class*="captcha"]'
+    )).some(isVisible);
+    if (hasCaptcha) {
+        return { state: 'checkpoint', detail: 'Terdeteksi widget captcha verifikasi pada ' + path };
+    }
+
+    const matchesSuspended = (t) => (
+        t.includes('your account has been suspended') ||
+        t.includes('we suspended your account') ||
+        t.includes("we've suspended your account") ||
+        t.includes('account has been suspended') ||
+        t.includes('your account has been disabled') ||
+        t.includes('we disabled your account') ||
+        t.includes('account has been disabled') ||
+        t.includes('akun anda telah ditangguhkan') ||
+        t.includes('kami menangguhkan akun anda') ||
+        t.includes('akun anda dinonaktifkan')
+    );
+
+    const matchesHumanCheckpoint = (t) => (
+        t.includes("confirm you're human") ||
+        t.includes('confirm you are human') ||
+        t.includes("help us confirm you're human") ||
+        t.includes('help us confirm you are human') ||
+        t.includes("confirm that you're human") ||
+        t.includes("let us know you're human") ||
+        t.includes('konfirmasi bahwa anda manusia') ||
+        t.includes('konfirmasi anda manusia') ||
+        t.includes('verifikasi bahwa anda bukan robot') ||
+        t.includes('help us confirm that you own this account') ||
+        t.includes('help us confirm you own this account') ||
+        t.includes("help us confirm it's you") ||
+        t.includes("confirm it's you") ||
+        t.includes("verify it's you") ||
+        t.includes('confirm your identity') ||
+        t.includes('verify your account') ||
+        t.includes('suspicious activity detected') ||
+        t.includes('we noticed unusual activity') ||
+        t.includes('enter the 6-digit code') ||
+        t.includes('enter your security code') ||
+        t.includes('enter confirmation code') ||
+        t.includes('enter the code') ||
+        t.includes('check your email') ||
+        t.includes('check your sms') ||
+        t.includes('check your whatsapp') ||
+        t.includes('check your notifications on another device') ||
+        t.includes('take a video selfie') ||
+        t.includes('record a video selfie') ||
+        t.includes('upload your id') ||
+        t.includes('upload a photo of your id') ||
+        t.includes('bantu kami mengonfirmasi') ||
+        t.includes('konfirmasi bahwa ini anda') ||
+        t.includes('konfirmasi identitas') ||
+        t.includes('verifikasi akun') ||
+        t.includes('periksa email anda') ||
+        t.includes('periksa notifikasi anda di perangkat lain') ||
+        t.includes('aktivitas yang tidak biasa') ||
+        t.includes('ambil video selfie') ||
+        t.includes('unggah tanda pengenal')
+    );
+
+    const matchesSoftRestriction = (t) => (
+        t.includes('try again later') ||
+        t.includes('coba lagi nanti') ||
+        t.includes('we restrict certain activity') ||
+        t.includes('kami membatasi aktivitas') ||
+        t.includes('we limit how often') ||
+        t.includes('kami membatasi seberapa sering') ||
+        t.includes('let us know if you think we made a mistake') ||
+        t.includes('automated behavior') ||
+        t.includes('perilaku otomatis') ||
+        t.includes('review followers') ||
+        t.includes('manually review') ||
+        t.includes('something went wrong')
+    );
+
+    // 4. Inspect visible dialog / alert overlays FIRST (check human verification before suspended)
+    const dialogNodes = Array.from(document.querySelectorAll(
+        '._a9-v, [role="dialog"], [role="alert"], [role="alertdialog"], .challenge, [data-testid="challenge-container"]'
+    ));
+    for (const el of dialogNodes) {
+        if (!isVisible(el)) continue;
+        const t = (el.innerText || '').toLowerCase().replace(/\s+/g, ' ').trim();
+        if (!t) continue;
+        if (matchesHumanCheckpoint(t)) return { state: 'checkpoint', detail: t.slice(0, 160) };
+        if (matchesSuspended(t)) return { state: 'suspended', detail: t.slice(0, 160) };
+        if (matchesSoftRestriction(t)) return { state: 'action_restricted', detail: t.slice(0, 160) };
+    }
+
+    // 5. Inspect visible main headings for full-page checkpoint/suspend notices
+    const headingNodes = Array.from(document.querySelectorAll('main h1, main h2, main h3, h1, h2, h3'));
+    let suspendedHeadingDetail = null;
+    for (const el of headingNodes) {
+        if (!isVisible(el)) continue;
+        const t = (el.innerText || '').toLowerCase().replace(/\s+/g, ' ').trim();
+        if (!t) continue;
+        if (matchesHumanCheckpoint(t)) return { state: 'checkpoint', detail: t.slice(0, 160) };
+        if (!suspendedHeadingDetail && matchesSuspended(t)) suspendedHeadingDetail = t.slice(0, 160);
+    }
+
+    // If on /accounts/suspended, check full body for human verification BEFORE treating a suspended heading as final
+    if (isSuspendedPath && matchesHumanCheckpoint(bodyText)) {
+        return { state: 'checkpoint', detail: 'Verifikasi human terdeteksi di HTML (' + path + '): ' + bodyText.slice(0, 130) };
+    }
+    if (suspendedHeadingDetail) {
+        return { state: 'suspended', detail: suspendedHeadingDetail };
+    }
+
+    // 6. Visible login form
+    const hasLoginForm = isVisible(document.querySelector('input[name="username"]')) &&
+                         isVisible(document.querySelector('input[name="password"]'));
+    if (hasLoginForm) {
+        return { state: 'login_required', detail: 'Form login Instagram terlihat' };
+    }
+
+    // 7. Positive healthy guard: regular profile actions or logged-in IG navigation
+    if (!isSuspendedPath) {
+        const hasProfileAction = Array.from(document.querySelectorAll('button, [role="button"]')).some(b => {
+            if (!isVisible(b)) return false;
+            const t = (b.innerText || b.textContent || '').trim().toLowerCase();
+            return t === 'follow' || t === 'following' || t === 'requested' ||
+                   t === 'ikuti' || t === 'mengikuti' || t === 'diminta' ||
+                   t === 'edit profile' || t === 'edit profil';
+        });
+        const hasIgNav = !!document.querySelector(
+            'nav, svg[aria-label="Home"], svg[aria-label="Beranda"], svg[aria-label="Search"], svg[aria-label="Cari"], a[href="/explore/"]'
+        );
+
+        if (hasProfileAction || hasIgNav) {
+            return { state: 'healthy', detail: 'Tab Instagram aktif normal' };
+        }
+    }
+
+    // 8. Fallback body check when not on a normal profile/nav (or when on /accounts/suspended)
+    if (matchesHumanCheckpoint(bodyText)) {
+        return { state: 'checkpoint', detail: 'Teks verifikasi checkpoint terdeteksi di halaman: ' + bodyText.slice(0, 130) };
+    }
+    if (matchesSuspended(bodyText)) {
+        return { state: 'suspended', detail: 'Teks akun ditangguhkan/dinonaktifkan terdeteksi di halaman: ' + bodyText.slice(0, 130) };
+    }
+
+    if (isSuspendedPath) {
+        if (path.startsWith('/accounts/disabled')) {
+            return { state: 'suspended', detail: 'Halaman akun dinonaktifkan (' + path + '): ' + bodyText.slice(0, 120) };
+        }
+        const hasVerifyBtn = Array.from(document.querySelectorAll('button, [role="button"], a')).some(el => {
+            if (!isVisible(el)) return false;
+            const t = (el.innerText || el.textContent || '').trim().toLowerCase();
+            return ['continue', 'next', 'verify', 'confirm', 'send code', 'lanjutkan', 'berikutnya', 'verifikasi', 'konfirmasi', 'kirim kode'].includes(t);
+        });
+        if (href.includes('__coig_ufac') || hasVerifyBtn) {
+            return { state: 'checkpoint', detail: 'Halaman verifikasi Instagram (' + path + '): ' + bodyText.slice(0, 120) };
+        }
+        return { state: 'suspended', detail: 'Halaman suspend Instagram (' + path + '): ' + bodyText.slice(0, 120) };
+    }
+
+    return { state: 'healthy', detail: 'Tab Instagram termuat tanpa indikasi checkpoint/suspend' };
+})()
+"#;
+
+pub fn parse_ig_state_value(val: &Value) -> IgPageState {
+    let state = val.get("state").and_then(Value::as_str).unwrap_or("healthy");
+    let detail = val
+        .get("detail")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+
+    match state {
+        "suspended" => IgPageState::Suspended(detail),
+        "checkpoint" => IgPageState::Checkpoint(detail),
+        "action_restricted" => IgPageState::ActionRestricted(detail),
+        "login_required" => IgPageState::LoginRequired(detail),
+        "loading" => IgPageState::Loading,
+        _ => IgPageState::Healthy,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_ig_state_separates_checkpoint_suspended_and_action_restricted() {
+        assert_eq!(
+            parse_ig_state_value(&json!({ "state": "action_restricted", "detail": "Try Again Later" })),
+            IgPageState::ActionRestricted("Try Again Later".into())
+        );
+        assert_eq!(
+            parse_ig_state_value(&json!({ "state": "checkpoint", "detail": "Confirm it's you" })),
+            IgPageState::Checkpoint("Confirm it's you".into())
+        );
+        assert_eq!(
+            parse_ig_state_value(&json!({ "state": "suspended", "detail": "Your account has been suspended" })),
+            IgPageState::Suspended("Your account has been suspended".into())
+        );
+        assert_eq!(
+            parse_ig_state_value(&json!({ "state": "login_required", "detail": "Login" })),
+            IgPageState::LoginRequired("Login".into())
+        );
+        assert_eq!(
+            parse_ig_state_value(&json!({ "state": "healthy", "detail": "ok" })),
+            IgPageState::Healthy
+        );
+    }
+
+    #[test]
+    fn health_js_covers_try_again_later_restriction_dialog() {
+        assert!(IG_HEALTH_CHECK_JS.contains("._a9-v"));
+        assert!(IG_HEALTH_CHECK_JS.contains("we restrict certain activity"));
+        assert!(IG_HEALTH_CHECK_JS.contains("action_restricted"));
+    }
+
+    #[test]
+    fn health_js_inspects_html_for_suspended_urls() {
+        // Must not prematurely return suspended solely from URL before checking HTML/DOM
+        assert!(!IG_HEALTH_CHECK_JS.contains("return { state: 'suspended', detail: 'URL diarahkan ke ' + path }"));
+        assert!(IG_HEALTH_CHECK_JS.contains("confirm you're human"));
+        assert!(IG_HEALTH_CHECK_JS.contains("__coig_ufac"));
+        assert!(IG_HEALTH_CHECK_JS.contains("isSuspendedPath && matchesHumanCheckpoint(bodyText)"));
+    }
+
+    #[test]
+    fn pr_social_missing_account_phrases_cover_couldnt_and_cannot() {
+        let src = include_str!("social_task.rs");
+        assert!(src.contains("couldn't find your instagram"));
+        assert!(src.contains("could not find your instagram"));
+        assert!(src.contains("cannot find your instagram"));
+    }
+
+    #[test]
+    fn unavailable_target_js_covers_sorry_page_not_available() {
+        assert!(IG_TARGET_UNAVAILABLE_JS.contains("sorry, this page isn't available"));
+        assert!(IG_TARGET_UNAVAILABLE_JS.contains("halaman ini tidak tersedia"));
+        assert!(IG_TARGET_UNAVAILABLE_JS.contains("hasFollowOrFollowedBtn"));
     }
 }
