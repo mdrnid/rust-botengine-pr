@@ -1,6 +1,12 @@
 import http from "node:http";
 import { pathToFileURL } from "node:url";
 import { DASHBOARD_HTML, formatMachinesResponse } from "./dashboard.mjs";
+import {
+  diffAlertKeys,
+  extractWorkerIssues,
+  readNtfyConfig,
+  sendNtfyNotifications,
+} from "./ntfy.mjs";
 
 const PORT = Number(process.env.PORT || 8888);
 const MONITOR_TOKEN = (process.env.MONITOR_TOKEN || "").trim();
@@ -8,6 +14,33 @@ const STALE_AFTER_SECS = Math.max(5, Number(process.env.STALE_AFTER_SECS || 25))
 const MAX_BODY_BYTES = 1024 * 1024;
 
 const machines = new Map();
+const notifiedAlertsByMachine = new Map();
+
+function syncAndNotifyNodeAlerts(machineId, label, status) {
+  const ntfyCfg = readNtfyConfig(process.env);
+  if (!ntfyCfg.enabled) {
+    return;
+  }
+
+  const prevKeys = notifiedAlertsByMachine.get(machineId) || new Set();
+  const issues = extractWorkerIssues(machineId, status);
+  const { toNotify, nextActiveKeys } = diffAlertKeys(prevKeys, issues, ntfyCfg.notifyTypes);
+  const nextSet = new Set(nextActiveKeys);
+  notifiedAlertsByMachine.set(machineId, nextSet);
+
+  if (toNotify.length > 0) {
+    void sendNtfyNotifications(ntfyCfg, machineId, label, toNotify).then((results) => {
+      const current = notifiedAlertsByMachine.get(machineId);
+      if (!current) return;
+      results.forEach((res, idx) => {
+        const ok = res.status === "fulfilled" && res.value === true;
+        if (!ok && toNotify[idx]) {
+          current.delete(toNotify[idx].key);
+        }
+      });
+    });
+  }
+}
 
 function nowUnix() {
   return Math.floor(Date.now() / 1000);
@@ -102,6 +135,7 @@ export function createRelayServer() {
           last_seen_unix: nowUnix(),
           status: body.status,
         });
+        syncAndNotifyNodeAlerts(machineId, label, body.status);
 
         sendJson(res, 200, { ok: true, machine_id: machineId });
       } catch (err) {

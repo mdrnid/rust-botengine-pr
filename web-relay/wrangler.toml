@@ -4,6 +4,8 @@ compatibility_date = "2026-01-01"
 
 [vars]
 STALE_AFTER_SECS = "25"
+NTFY_URL = "https://ntfy.sh"
+NTFY_NOTIFY_TYPES = "checkpoint"
 
 [durable_objects]
 bindings = [

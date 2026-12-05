@@ -1,5 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
 import { DASHBOARD_HTML, formatMachinesResponse } from "./dashboard.mjs";
+import {
+  diffAlertKeys,
+  extractWorkerIssues,
+  readNtfyConfig,
+  sendNtfyNotifications,
+} from "./ntfy.mjs";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -31,6 +37,61 @@ export class MonitorHub extends DurableObject {
         status_json TEXT NOT NULL
       )
     `);
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS notified_alerts (
+        alert_key TEXT PRIMARY KEY,
+        machine_id TEXT NOT NULL,
+        notified_at_unix INTEGER NOT NULL
+      )
+    `);
+  }
+
+  syncAndNotifyAlerts(machineId, label, status, nowUnix, originUrl) {
+    const ntfyCfg = readNtfyConfig(this.env, originUrl);
+    if (!ntfyCfg.enabled) {
+      return;
+    }
+
+    const prevRows = this.ctx.storage.sql
+      .exec("SELECT alert_key FROM notified_alerts WHERE machine_id = ?1", machineId)
+      .toArray();
+    const prevKeys = new Set(prevRows.map((r) => r.alert_key));
+    const issues = extractWorkerIssues(machineId, status);
+    const { toNotify, nextActiveKeys } = diffAlertKeys(prevKeys, issues, ntfyCfg.notifyTypes);
+    const nextSet = new Set(nextActiveKeys);
+
+    for (const oldKey of prevKeys) {
+      if (!nextSet.has(oldKey)) {
+        this.ctx.storage.sql.exec("DELETE FROM notified_alerts WHERE alert_key = ?1", oldKey);
+      }
+    }
+    for (const issue of toNotify) {
+      this.ctx.storage.sql.exec(
+        `INSERT INTO notified_alerts (alert_key, machine_id, notified_at_unix)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(alert_key) DO UPDATE SET notified_at_unix = excluded.notified_at_unix`,
+        issue.key,
+        machineId,
+        nowUnix
+      );
+    }
+
+    if (toNotify.length > 0) {
+      const notifyTask = sendNtfyNotifications(ntfyCfg, machineId, label, toNotify).then((results) => {
+        results.forEach((res, idx) => {
+          const ok = res.status === "fulfilled" && res.value === true;
+          if (!ok && toNotify[idx]) {
+            this.ctx.storage.sql.exec(
+              "DELETE FROM notified_alerts WHERE alert_key = ?1",
+              toNotify[idx].key
+            );
+          }
+        });
+      });
+      if (typeof this.ctx?.waitUntil === "function") {
+        this.ctx.waitUntil(notifyTask);
+      }
+    }
   }
 
   async fetch(request) {
@@ -64,6 +125,7 @@ export class MonitorHub extends DurableObject {
           nowUnix,
           JSON.stringify(body.status)
         );
+        this.syncAndNotifyAlerts(machineId, label, body.status, nowUnix, url.origin);
         return jsonResponse({ ok: true, machine_id: machineId });
       } catch (err) {
         return jsonResponse({ ok: false, error: err?.message || "Invalid JSON" }, 400);
