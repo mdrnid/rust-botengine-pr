@@ -7,7 +7,6 @@ mod logger;
 mod machine_profile;
 mod server;
 mod social_task;
-mod stealth;
 mod tui;
 
 use anyhow::{Context, Result};
@@ -23,6 +22,22 @@ struct Cli {
     /// Select a page target whose URL contains this value
     #[arg(long, global = true)]
     target: Option<String>,
+
+    /// Deployed Cloud Web Monitor URL for pushing status (env: MONITOR_URL)
+    #[arg(long, global = true)]
+    monitor_url: Option<String>,
+
+    /// Bearer token for Cloud Web Monitor /api/ingest (env: MONITOR_TOKEN)
+    #[arg(long, global = true)]
+    monitor_token: Option<String>,
+
+    /// Unique machine identifier for multi-laptop dashboard (env: MACHINE_ID)
+    #[arg(long, global = true)]
+    machine_id: Option<String>,
+
+    /// Human-readable laptop label shown on Cloud Web Monitor (env: MACHINE_LABEL)
+    #[arg(long, global = true)]
+    machine_label: Option<String>,
 
     #[command(subcommand)]
     command: Command,
@@ -177,12 +192,12 @@ enum Command {
         #[arg(short, long)]
         cycles: Option<usize>,
 
-        /// Minimum extra jitter in seconds when safety break timeout is encountered (default: 60)
-        #[arg(long, default_value_t = 60)]
+        /// Minimum extra jitter in seconds when safety break timeout is encountered (default: 3)
+        #[arg(long, default_value_t = 3)]
         min_break_jitter: u64,
 
-        /// Maximum extra jitter in seconds when safety break timeout is encountered (default: 120)
-        #[arg(long, default_value_t = 120)]
+        /// Maximum extra jitter in seconds when safety break timeout is encountered (default: 10)
+        #[arg(long, default_value_t = 10)]
         max_break_jitter: u64,
 
         /// Keep browsers open in background instead of closing inactive batches
@@ -221,6 +236,12 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    server::configure_cloud_monitor(
+        cli.monitor_url.clone(),
+        cli.monitor_token.clone(),
+        cli.machine_id.clone(),
+        cli.machine_label.clone(),
+    );
 
     if let Command::AutoFollow {
         workers,
@@ -295,6 +316,7 @@ async fn main() -> Result<()> {
         let sl = if fast || session_limit == 0 { None } else { Some(session_limit) };
 
         server::set_engine_running(true);
+        server::spawn_cloud_pusher_if_configured(8888);
         println!("Menjalankan {} worker pada endpoint: {:?}", endpoint_list.len(), endpoint_list);
         return social_task::run_multi_workers(endpoint_list, min_delay, max_delay, max, sl, fast, background, full_log).await;
     }

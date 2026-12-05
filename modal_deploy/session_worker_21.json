@@ -1,0 +1,128 @@
+{
+  "worker_id": 21,
+  "cookies": [
+    {
+      "name": "kd",
+      "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ0Ijoia2QiLCJpZHMiOlszNjc2NDZdLCJpYXQiOjE3OTU1MjU1NTYsImV4cCI6MTgzMDA4NTU1Nn0.1tRMLkTSdfIjl8-eGfLgmexGb7J0HJk31Q6yMpq3Soc",
+      "domain": "www.pr.social",
+      "path": "/api",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "Strict",
+      "expires": 1830085558.070201
+    },
+    {
+      "name": "datr",
+      "value": "5IcFa2RlsLIKBtpbXgLkzAhu",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "None",
+      "expires": 1830084581.561903
+    },
+    {
+      "name": "ig_did",
+      "value": "81AB8319-885E-46D4-8551-B993B78AAE86",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "None",
+      "expires": 1827060581.561971
+    },
+    {
+      "name": "mid",
+      "value": "awWH5AALAAFbmFbylV3ul4IxFm6P",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "None",
+      "expires": 1830084581.562014
+    },
+    {
+      "name": "dpr",
+      "value": "1.25",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": false,
+      "sameSite": "None",
+      "expires": 1796131683
+    },
+    {
+      "name": "door",
+      "value": "new",
+      "domain": "www.pr.social",
+      "path": "/",
+      "secure": false,
+      "httpOnly": false,
+      "sameSite": "Lax",
+      "expires": 1795610982.729319
+    },
+    {
+      "name": "token",
+      "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6MzY3NjQ2LCJyb2xlIjoidXNlciIsInR2IjoxLCJpYXQiOjE3OTU1MjU1NTYsImV4cCI6MTc5NjEzMDM1Nn0.SVtz7FgBALfHgCIjsojSAgNv8kEQnNAXyeRV7hZ_OFw",
+      "domain": "www.pr.social",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "Strict",
+      "expires": 1796130358.070089
+    },
+    {
+      "name": "csrftoken",
+      "value": "25i34bd2AvUeO8HdYn0nYC6YPSHFwaB0",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": false,
+      "expires": 1830086881.031629
+    },
+    {
+      "name": "ds_user_id",
+      "value": "64101166670",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": false,
+      "sameSite": "None",
+      "expires": 1803302881.031793
+    },
+    {
+      "name": "sessionid",
+      "value": "64101166670%3Ag3nOXYFU0Gnvhf%3A18%3AAYmk2O0m5anmwzOrmMnxNRkyQkaSufJLAK0xbOSm5g",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "None",
+      "expires": 1827061654.082949
+    },
+    {
+      "name": "wd",
+      "value": "987x551",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": false,
+      "sameSite": "Lax",
+      "expires": 1796131683
+    },
+    {
+      "name": "rur",
+      "value": "MAZ%2C17841464280102645%2C1796736487%3A01ff5d6b6b678250fbd2268283d2a899ca410f1c90f004b50049070af83a2291ad8168f0",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "Lax"
+    }
+  ],
+  "local_storage": {
+    "userMode": "worker",
+    "pr-social-lang": "en",
+    "pr-user-cache-v1": "{\"id\":367646,\"email\":\"mwupgy3soevv@ve0ai.com\",\"username\":\"modal02\",\"balance\":0,\"role\":\"user\",\"ref_code\":\"88148ae4\",\"cabinet\":[\"dashboard\",\"tasks\",\"premium\",\"my-tasks\",\"wallet\",\"leaderboard\",\"tools\",\"referrals\",\"profile\",\"support\",\"orders\",\"create-order\"],\"cabinet_back\":false}"
+  }
+}

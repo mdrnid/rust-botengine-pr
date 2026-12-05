@@ -1,0 +1,148 @@
+{
+  "worker_id": 20,
+  "cookies": [
+    {
+      "name": "kd",
+      "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ0Ijoia2QiLCJpZHMiOlszNjY0MDddLCJpYXQiOjE3OTU1MjEzOTYsImV4cCI6MTgzMDA4MTM5Nn0.-uPu7GA3iY-k5g2BcLwOdF7ZGnNJ7rYiWHv71z-IeyM",
+      "domain": "www.pr.social",
+      "path": "/api",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "Strict",
+      "expires": 1830081397.518012
+    },
+    {
+      "name": "datr",
+      "value": "p3kFaxiOl7UQB4663OPNrcE-",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "None",
+      "expires": 1830080936.240252
+    },
+    {
+      "name": "ig_did",
+      "value": "35DC2114-62AD-41A5-A8D7-F3CE657E37B1",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "None",
+      "expires": 1827056936.24037
+    },
+    {
+      "name": "mid",
+      "value": "awV5pwALAAFuKzv2Ytx2kjBQri0Y",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "None",
+      "expires": 1830080936.240429
+    },
+    {
+      "name": "dpr",
+      "value": "1.25",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": false,
+      "sameSite": "None",
+      "expires": 1796128094
+    },
+    {
+      "name": "door",
+      "value": "new",
+      "domain": "www.pr.social",
+      "path": "/",
+      "secure": false,
+      "httpOnly": false,
+      "sameSite": "Lax",
+      "expires": 1795607337.525417
+    },
+    {
+      "name": "token",
+      "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6MzY2NDA3LCJyb2xlIjoidXNlciIsInR2IjoxLCJpYXQiOjE3OTU1MjEzOTYsImV4cCI6MTc5NjEyNjE5Nn0.8NuxalSOmT4uL26KQsYPa_kYeDQ4YvZJ2WRtE0QfdWI",
+      "domain": "www.pr.social",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "Strict",
+      "expires": 1796126197.517922
+    },
+    {
+      "name": "csrftoken",
+      "value": "U4Hxl9VLFd6CoSP182kCNhioech3TUiP",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": false,
+      "expires": 1830083292.646893
+    },
+    {
+      "name": "ds_user_id",
+      "value": "53303131959",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": false,
+      "sameSite": "None",
+      "expires": 1803299292.647422
+    },
+    {
+      "name": "sessionid",
+      "value": "53303131959%3A9UkXZLAIiKSEEK%3A28%3AAYntrIckkYOllM3m9W805DXv2HASHAFdtiq7CmUnfw",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "None",
+      "expires": 1827057527.41019
+    },
+    {
+      "name": "ps_l",
+      "value": "1",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "Lax",
+      "expires": 1830081875.793635
+    },
+    {
+      "name": "ps_n",
+      "value": "1",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "None",
+      "expires": 1830081875.793837
+    },
+    {
+      "name": "wd",
+      "value": "987x607",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": false,
+      "sameSite": "Lax",
+      "expires": 1796128094
+    },
+    {
+      "name": "rur",
+      "value": "PRN%2C17841453398772891%2C1796732898%3A01ffb71ffbdb4798373155dcb3474fc196da1bf66cb925faf72ce0defca5f4a5747266ed",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "Lax"
+    }
+  ],
+  "local_storage": {
+    "userMode": "worker",
+    "pr-social-lang": "en",
+    "pr-user-cache-v1": "{\"id\":366407,\"email\":\"spatial.manatee.gokf@hidingpost.net\",\"username\":\"modal01\",\"balance\":0,\"role\":\"user\",\"ref_code\":\"a5017615\",\"cabinet\":[\"dashboard\",\"tasks\",\"premium\",\"my-tasks\",\"wallet\",\"leaderboard\",\"tools\",\"referrals\",\"profile\",\"support\",\"orders\",\"create-order\"],\"cabinet_back\":false}"
+  }
+}

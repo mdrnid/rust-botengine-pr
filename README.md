@@ -274,3 +274,6 @@ Pantau status proses engine, port worker browser, ketersediaan tab (PR.Social & 
 ## Safety
 
 Use only on websites and workflows where automation and inspection are allowed. Keep remote debugging ports bound to localhost.
+
+
+#MONITOR TOKEN = rustengine

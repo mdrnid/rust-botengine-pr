@@ -69,7 +69,6 @@ pub struct SocialAutomation {
     initial_delay_secs: u64,
     pub fast_mode: bool,
     pub background_mode: bool,
-    pub skip_ten_task_cooldown: bool,
     pub ig_username: String,
     active_tab: Option<ActiveTab>,
 }
@@ -133,7 +132,6 @@ impl SocialAutomation {
             initial_delay_secs: if fast_mode { 0 } else { initial_delay_secs },
             fast_mode,
             background_mode,
-            skip_ten_task_cooldown: false,
             ig_username,
             active_tab: None,
         };
@@ -382,24 +380,21 @@ impl SocialAutomation {
                         crate::tui::worker_log(wid, format!("Log error: {e}"));
                     }
 
-                    // Cooldown check (skipped under batch_orchestrator since batches rotate every 25 tasks).
-                    if self.fast_mode && !self.skip_ten_task_cooldown {
-                        if completed > 0 && completed % 10 == 0 {
-                            crate::tui::update_worker(wid, None, Some("COOLDOWN"), None, Some("Istirahat 60s setiap 10 task"));
-                            crate::tui::worker_log(wid, format!("Cooldown 60 detik setelah {completed} task..."));
-                            countdown(wid, 60, 10).await;
-                            let _ = self.focus_tab(ActiveTab::PrSocial).await;
-                            let _ = self.pr_browser.reload().await;
-                            self.ensure_background_zorder();
-                            tokio::time::sleep(Duration::from_millis(2000)).await;
+                    if should_take_ten_task_cooldown(self.fast_mode, completed, max_tasks) {
+                        crate::tui::update_worker(wid, None, Some("COOLDOWN"), None, Some("Istirahat 60s setiap 10 task"));
+                        crate::tui::worker_log(wid, format!("Cooldown 60 detik setelah {completed} task..."));
+                        countdown(wid, 60, 10).await;
+                        let _ = self.focus_tab(ActiveTab::PrSocial).await;
+                        let _ = self.pr_browser.reload().await;
+                        self.ensure_background_zorder();
+                        tokio::time::sleep(Duration::from_millis(2000)).await;
 
-                            let break_info = self.check_safety_break_details().await.unwrap_or_default();
-                            if break_info.detected {
-                                crate::tui::update_worker(wid, None, Some("BREAK"), None, Some("Terdeteksi safety break PR.Social"));
-                                let total_secs = session_start.elapsed().as_secs();
-                                let _ = self.logger.write_summary(completed, errors, total_secs);
-                                return Ok(LoopResult::SafetyBreak(break_info));
-                            }
+                        let break_info = self.check_safety_break_details().await.unwrap_or_default();
+                        if break_info.detected {
+                            crate::tui::update_worker(wid, None, Some("BREAK"), None, Some("Terdeteksi safety break PR.Social"));
+                            let total_secs = session_start.elapsed().as_secs();
+                            let _ = self.logger.write_summary(completed, errors, total_secs);
+                            return Ok(LoopResult::SafetyBreak(break_info));
                         }
                     } else if !self.fast_mode && completed >= next_batch_target {
                         let cool = rand::rng().random_range(self.cooldown_min_secs..=self.cooldown_max_secs);
@@ -1617,7 +1612,8 @@ impl SocialAutomation {
     pub async fn check_safety_break_details(&self) -> Result<SafetyBreakDetails> {
         let script = r#"
         (() => {
-            const text = (document.body ? document.body.innerText : '').toLowerCase();
+            const rawBody = document.body ? document.body.innerText : '';
+            const text = rawBody.toLowerCase();
             const headings = Array.from(document.querySelectorAll('h3, h2, h1, b, strong, p, div, span'));
             const hasSafetyBreak = headings.some(el => (el.innerText || '').toLowerCase().includes('a break to keep your accounts safe'))
                 || text.includes('a break to keep your accounts safe')
@@ -1632,22 +1628,32 @@ impl SocialAutomation {
             let displayDuration = "";
 
             if (untilEl) {
-                const rawUntil = untilEl.getAttribute('data-until');
+                const rawUntil = (untilEl.getAttribute('data-until') || '').trim();
                 if (rawUntil) {
-                    untilMs = parseFloat(rawUntil);
+                    const num = Number(rawUntil);
+                    if (Number.isFinite(num) && num > 0) {
+                        untilMs = num < 1e12 ? num * 1000 : num;
+                    } else {
+                        const parsed = Date.parse(rawUntil);
+                        if (Number.isFinite(parsed) && parsed > 0) {
+                            untilMs = parsed;
+                        }
+                    }
                 }
                 displayDuration = (untilEl.innerText || untilEl.textContent || '').trim();
+            }
+
+            if (!/\d/.test(displayDuration)) {
+                const match = rawBody.match(/\b(?:\d{1,2}:\d{2}(?::\d{2})?|(?:\d+\s*(?:h|hr|hrs|hours?|m|min|mins|minutes?|s|sec|secs|seconds?)\s*)+)/i);
+                if (match) {
+                    displayDuration = match[0].trim();
+                }
             }
 
             const now = Date.now();
             let remainingSeconds = 0;
             if (untilMs && untilMs > now) {
                 remainingSeconds = Math.round((untilMs - now) / 1000);
-            } else if (displayDuration) {
-                const match = displayDuration.match(/(\d+)\s*(?:min|m)/i);
-                if (match) {
-                    remainingSeconds = parseInt(match[1], 10) * 60;
-                }
             }
 
             return {
@@ -1659,7 +1665,10 @@ impl SocialAutomation {
         })()
         "#;
         let res = self.pr_browser.evaluate(script).await?;
-        let parsed: SafetyBreakDetails = serde_json::from_value(res).unwrap_or_default();
+        let mut parsed: SafetyBreakDetails = serde_json::from_value(res).unwrap_or_default();
+        if parsed.detected {
+            parsed.remaining_seconds = resolve_safety_break_seconds(parsed.remaining_seconds, &parsed.display_duration);
+        }
         Ok(parsed)
     }
 
@@ -2131,6 +2140,10 @@ pub const IG_HEALTH_CHECK_JS: &str = r#"
         t.includes('record a video selfie') ||
         t.includes('upload your id') ||
         t.includes('upload a photo of your id') ||
+        t.includes('you submitted an appeal') ||
+        t.includes('submitted an appeal') ||
+        t.includes('submit a different id') ||
+        t.includes("we couldn't confirm your identity") ||
         t.includes('bantu kami mengonfirmasi') ||
         t.includes('konfirmasi bahwa ini anda') ||
         t.includes('konfirmasi identitas') ||
@@ -2259,6 +2272,106 @@ pub fn parse_ig_state_value(val: &Value) -> IgPageState {
     }
 }
 
+pub fn parse_duration_text(text: &str) -> Option<u64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    for token in trimmed.split(|c: char| !c.is_ascii_digit() && c != ':') {
+        if token.contains(':') {
+            let parts: Vec<&str> = token.split(':').filter(|p| !p.is_empty()).collect();
+            if parts.len() == 2 {
+                if let (Ok(m), Ok(s)) = (parts[0].parse::<u64>(), parts[1].parse::<u64>()) {
+                    if s < 60 {
+                        return Some(m * 60 + s);
+                    }
+                }
+            } else if parts.len() == 3 {
+                if let (Ok(h), Ok(m), Ok(s)) = (
+                    parts[0].parse::<u64>(),
+                    parts[1].parse::<u64>(),
+                    parts[2].parse::<u64>(),
+                ) {
+                    if m < 60 && s < 60 {
+                        return Some(h * 3600 + m * 60 + s);
+                    }
+                }
+            }
+        }
+    }
+
+    let chars: Vec<char> = trimmed.to_ascii_lowercase().chars().collect();
+    let mut i = 0;
+    let mut total_secs: u64 = 0;
+    let mut matched = false;
+
+    while i < chars.len() {
+        if !chars[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let num_start = i;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        let Ok(val) = chars[num_start..i].iter().collect::<String>().parse::<u64>() else {
+            continue;
+        };
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        let unit_start = i;
+        while i < chars.len() && chars[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let unit: String = chars[unit_start..i].iter().collect();
+        match unit.as_str() {
+            "h" | "hr" | "hrs" | "hour" | "hours" => {
+                total_secs += val * 3600;
+                matched = true;
+            }
+            "m" | "min" | "mins" | "minute" | "minutes" => {
+                total_secs += val * 60;
+                matched = true;
+            }
+            "s" | "sec" | "secs" | "second" | "seconds" => {
+                total_secs += val;
+                matched = true;
+            }
+            _ => {}
+        }
+    }
+
+    matched.then_some(total_secs)
+}
+
+pub fn resolve_safety_break_seconds(until_remaining_secs: u64, display_duration: &str) -> u64 {
+    let Some(text_secs) = parse_duration_text(display_duration) else {
+        return until_remaining_secs;
+    };
+
+    if text_secs == 0 || until_remaining_secs == 0 {
+        return text_secs;
+    }
+
+    let lower = display_duration.to_ascii_lowercase();
+    let has_seconds_precision = lower.contains(':')
+        || lower.split(|c: char| !c.is_ascii_alphabetic()).any(|w| {
+            matches!(w, "s" | "sec" | "secs" | "second" | "seconds")
+        });
+
+    if has_seconds_precision || until_remaining_secs.abs_diff(text_secs) > 90 {
+        text_secs
+    } else {
+        until_remaining_secs
+    }
+}
+
+pub fn should_take_ten_task_cooldown(fast_mode: bool, completed: usize, max_tasks: Option<usize>) -> bool {
+    fast_mode && completed > 0 && completed % 10 == 0 && max_tasks.map_or(true, |m| completed < m)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2302,6 +2415,7 @@ mod tests {
         assert!(IG_HEALTH_CHECK_JS.contains("confirm you're human"));
         assert!(IG_HEALTH_CHECK_JS.contains("__coig_ufac"));
         assert!(IG_HEALTH_CHECK_JS.contains("isSuspendedPath && matchesHumanCheckpoint(bodyText)"));
+        assert!(IG_HEALTH_CHECK_JS.contains("you submitted an appeal"));
     }
 
     #[test]
@@ -2317,5 +2431,43 @@ mod tests {
         assert!(IG_TARGET_UNAVAILABLE_JS.contains("sorry, this page isn't available"));
         assert!(IG_TARGET_UNAVAILABLE_JS.contains("halaman ini tidak tersedia"));
         assert!(IG_TARGET_UNAVAILABLE_JS.contains("hasFollowOrFollowedBtn"));
+    }
+
+    #[test]
+    fn parse_duration_text_handles_hms_mmss_and_seconds() {
+        assert_eq!(parse_duration_text("14m 20s"), Some(14 * 60 + 20));
+        assert_eq!(parse_duration_text("05:32"), Some(5 * 60 + 32));
+        assert_eq!(parse_duration_text("1:05:30"), Some(3600 + 5 * 60 + 30));
+        assert_eq!(parse_duration_text("45s"), Some(45));
+        assert_eq!(parse_duration_text("1 hour 10 minutes"), Some(3600 + 10 * 60));
+        assert_eq!(parse_duration_text("0s"), Some(0));
+        assert_eq!(parse_duration_text("soon"), None);
+    }
+
+    #[test]
+    fn resolve_safety_break_seconds_prefers_accurate_relative_duration_over_skewed_clock() {
+        // Precise relative text beats local-clock skew
+        assert_eq!(resolve_safety_break_seconds(1200, "14m 20s"), 860);
+        // Coarse text + large skew (>90s) trusts relative text
+        assert_eq!(resolve_safety_break_seconds(1800, "15 minutes"), 900);
+        // Coarse text without clock skew keeps exact until_remaining_secs
+        assert_eq!(resolve_safety_break_seconds(860, "15 minutes"), 860);
+        // Website showing 0s immediately clears skewed data-until
+        assert_eq!(resolve_safety_break_seconds(240, "0s"), 0);
+        // Missing/expired until falls back to parsed text
+        assert_eq!(resolve_safety_break_seconds(0, "05:32"), 332);
+        // Empty text falls back to until_remaining_secs
+        assert_eq!(resolve_safety_break_seconds(420, ""), 420);
+    }
+
+    #[test]
+    fn should_take_ten_task_cooldown_rests_every_ten_before_batch_completion() {
+        assert!(!should_take_ten_task_cooldown(true, 0, Some(20)));
+        assert!(!should_take_ten_task_cooldown(true, 9, Some(20)));
+        assert!(should_take_ten_task_cooldown(true, 10, Some(20)));
+        assert!(!should_take_ten_task_cooldown(true, 20, Some(20)));
+        assert!(should_take_ten_task_cooldown(true, 20, Some(50)));
+        assert!(should_take_ten_task_cooldown(true, 20, None));
+        assert!(!should_take_ten_task_cooldown(false, 10, Some(20)));
     }
 }

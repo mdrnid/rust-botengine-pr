@@ -1,5 +1,4 @@
 use crate::cdp::CdpClient;
-use crate::stealth;
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::time::Duration;
@@ -51,29 +50,6 @@ impl Browser {
         let cdp = CdpClient::connect(ws).await?;
         cdp.command("Page.enable", serde_json::json!({})).await?;
         cdp.command("Runtime.enable", serde_json::json!({})).await?;
-
-        let port_opt = endpoint
-            .trim_end_matches('/')
-            .rsplit(':')
-            .next()
-            .and_then(|s| s.parse::<u16>().ok());
-        if let Some(port) = port_opt {
-            let base = crate::server::batch_base_port();
-            let wid = if port >= base {
-                (port - base) as usize + 1
-            } else {
-                1
-            };
-            let replacements = crate::server::load_replacements().await;
-            let batch_id = crate::server::batch_id_for_worker(wid, &replacements);
-            if let Ok(env) = crate::machine_profile::resolve_worker_environment(wid, batch_id) {
-                stealth::inject_stealth_with_machine(&cdp, &env.machine).await?;
-            } else {
-                stealth::inject_stealth(&cdp).await?;
-            }
-        } else {
-            stealth::inject_stealth(&cdp).await?;
-        }
         Ok(Self { cdp })
     }
 

@@ -16,6 +16,165 @@ static BATCH_WORKERS_PER_BATCH: AtomicUsize = AtomicUsize::new(2);
 static BATCH_BASE_PORT: AtomicU16 = AtomicU16::new(9222);
 static ENGINE_RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE_BATCH_IDS: OnceLock<Mutex<Vec<usize>>> = OnceLock::new();
+static CLOUD_MONITOR: OnceLock<Mutex<Option<CloudMonitorConfig>>> = OnceLock::new();
+static CLOUD_PUSHER_STARTED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone)]
+pub struct CloudMonitorConfig {
+    pub monitor_url: String,
+    pub monitor_token: Option<String>,
+    pub machine_id: String,
+    pub machine_label: String,
+}
+
+fn non_empty(val: Option<String>) -> Option<String> {
+    val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn parse_dotenv_value(content: &str, key: &str) -> Option<String> {
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim() == key {
+                let cleaned = v
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .trim()
+                    .to_string();
+                if !cleaned.is_empty() {
+                    return Some(cleaned);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_setting(
+    cli_val: Option<String>,
+    key: &str,
+    dotenv_content: Option<&str>,
+) -> Option<String> {
+    non_empty(cli_val)
+        .or_else(|| non_empty(std::env::var(key).ok()))
+        .or_else(|| dotenv_content.and_then(|raw| parse_dotenv_value(raw, key)))
+}
+
+fn load_dotenv_content() -> Option<String> {
+    if let Ok(raw) = std::fs::read_to_string(".env") {
+        return Some(raw);
+    }
+    if let Ok(raw) = std::fs::read_to_string("../.env") {
+        return Some(raw);
+    }
+    let exe_root = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent()?.parent()?.parent()?.join(".env").into());
+    exe_root.and_then(|p| std::fs::read_to_string(p).ok())
+}
+
+pub fn configure_cloud_monitor(
+    monitor_url: Option<String>,
+    monitor_token: Option<String>,
+    machine_id: Option<String>,
+    machine_label: Option<String>,
+) {
+    let dotenv_content = load_dotenv_content();
+    let dotenv = dotenv_content.as_deref();
+    let url = resolve_setting(monitor_url, "MONITOR_URL", dotenv);
+    let lock = CLOUD_MONITOR.get_or_init(|| Mutex::new(None));
+    let Ok(mut guard) = lock.lock() else {
+        return;
+    };
+
+    let Some(raw_url) = url else {
+        *guard = None;
+        return;
+    };
+
+    let id = resolve_setting(machine_id, "MACHINE_ID", dotenv)
+        .or_else(|| non_empty(std::env::var("COMPUTERNAME").ok()))
+        .or_else(|| non_empty(std::env::var("HOSTNAME").ok()))
+        .unwrap_or_else(|| "laptop-default".to_string());
+    let label =
+        resolve_setting(machine_label, "MACHINE_LABEL", dotenv).unwrap_or_else(|| id.clone());
+    let token = resolve_setting(monitor_token, "MONITOR_TOKEN", dotenv);
+
+    *guard = Some(CloudMonitorConfig {
+        monitor_url: raw_url.trim_end_matches('/').to_string(),
+        monitor_token: token,
+        machine_id: id,
+        machine_label: label,
+    });
+}
+
+pub async fn push_status_once(
+    client: &reqwest::Client,
+    cfg: &CloudMonitorConfig,
+    port: u16,
+) -> Result<()> {
+    let status = scan_status(port).await;
+    let payload = serde_json::json!({
+        "machine_id": cfg.machine_id,
+        "machine_label": cfg.machine_label,
+        "pushed_at_unix": chrono::Utc::now().timestamp(),
+        "status": status,
+    });
+    let endpoint = format!("{}/api/ingest", cfg.monitor_url);
+    let mut req = client.post(&endpoint).json(&payload);
+    if let Some(ref token) = cfg.monitor_token {
+        req = req.bearer_auth(token);
+    }
+    let resp = req.send().await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("Cloud monitor returned HTTP {}", resp.status());
+    }
+    Ok(())
+}
+
+pub fn spawn_cloud_pusher_if_configured(port: u16) {
+    let cfg_opt = CLOUD_MONITOR
+        .get()
+        .and_then(|lock| lock.lock().ok().and_then(|g| g.clone()));
+    let Some(cfg) = cfg_opt else {
+        return;
+    };
+    if CLOUD_PUSHER_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    crate::tui::batch_log(format!(
+        "Cloud Monitor pusher aktif ({}) -> {}",
+        cfg.machine_id, cfg.monitor_url
+    ));
+
+    tokio::spawn(async move {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap_or_default();
+        let mut logged_failure = false;
+        loop {
+            match push_status_once(&client, &cfg, port).await {
+                Ok(()) => {
+                    logged_failure = false;
+                }
+                Err(e) if !logged_failure => {
+                    logged_failure = true;
+                    crate::tui::batch_log(format!(
+                        "Cloud Monitor push sementara gagal (akan retry): {e:#}"
+                    ));
+                }
+                Err(_) => {}
+            }
+            tokio::time::sleep(Duration::from_secs(8)).await;
+        }
+    });
+}
 
 pub fn set_batch_topology(num_batches: usize, workers_per_batch: usize, base_port: u16) {
     BATCH_COUNT.store(num_batches.max(1), Ordering::SeqCst);
@@ -781,6 +940,8 @@ pub async fn run_server(bind_addr: String, mut port: u16) -> Result<()> {
     } else {
         crate::tui::batch_log(format!("Web Monitor aktif: http://{local_ip}:{port} (Lokal: http://localhost:{port})"));
     }
+
+    spawn_cloud_pusher_if_configured(port);
 
     // Background watcher: auto-resolve alerts when user fixes IG in Chrome even if web dashboard isn't open.
     tokio::spawn(async {
@@ -1612,5 +1773,77 @@ mod tests {
         assert!(slots.contains(&(7, 15, 4)));
         assert!(slots.contains(&(15, 15, 8)));
         assert!(slots.contains(&(16, 16, 8)));
+    }
+
+    #[tokio::test]
+    async fn cloud_push_once_sends_bearer_token_and_machine_id() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut data = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut chunk).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&data);
+                if let Some(hdr_end) = text.find("\r\n\r\n") {
+                    let content_len = text[..hdr_end]
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if data.len() >= hdr_end + 4 + content_len {
+                        break;
+                    }
+                }
+            }
+            let req = String::from_utf8_lossy(&data).to_string();
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
+                .await;
+            let _ = sock.flush().await;
+            let _ = sock.shutdown().await;
+            req
+        });
+
+        let cfg = CloudMonitorConfig {
+            monitor_url: format!("http://{addr}"),
+            monitor_token: Some("secret-123".to_string()),
+            machine_id: "laptop-2".to_string(),
+            machine_label: "Laptop Cadangan".to_string(),
+        };
+        let client = reqwest::Client::new();
+        push_status_once(&client, &cfg, 8888)
+            .await
+            .expect("push succeeds");
+
+        let captured = server_task.await.expect("join");
+        let lower = captured.to_ascii_lowercase();
+        assert!(captured.starts_with("POST /api/ingest"));
+        assert!(lower.contains("authorization: bearer secret-123"));
+        assert!(captured.contains("\"machine_id\":\"laptop-2\""));
+    }
+
+    #[test]
+    fn parse_dotenv_value_handles_quotes_and_comments() {
+        let sample = "# Cloud relay\nMONITOR_URL=\"https://example.workers.dev\"\nMONITOR_TOKEN='rustengine'\n";
+        assert_eq!(
+            parse_dotenv_value(sample, "MONITOR_URL").as_deref(),
+            Some("https://example.workers.dev")
+        );
+        assert_eq!(
+            parse_dotenv_value(sample, "MONITOR_TOKEN").as_deref(),
+            Some("rustengine")
+        );
+        assert_eq!(parse_dotenv_value(sample, "MACHINE_ID"), None);
     }
 }

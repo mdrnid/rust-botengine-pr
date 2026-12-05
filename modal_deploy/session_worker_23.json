@@ -1,0 +1,158 @@
+{
+  "worker_id": 23,
+  "cookies": [
+    {
+      "name": "kd",
+      "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ0Ijoia2QiLCJpZHMiOlszNjgzNDddLCJpYXQiOjE3OTU1Mjc4MzYsImV4cCI6MTgzMDA4NzgzNn0.7g0Z1rlTwRLpiZgSXUNtb7Gs5ZyQ1EP-_m-b7aaDpEo",
+      "domain": "www.pr.social",
+      "path": "/api",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "Strict",
+      "expires": 1830087837.95564
+    },
+    {
+      "name": "datr",
+      "value": "ZpMFa_iuIG0RGY9HKO_KTbMG",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "None",
+      "expires": 1830087527.835222
+    },
+    {
+      "name": "ig_did",
+      "value": "904BB7EB-37A3-4782-AF29-AA43EE2EDD80",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "None",
+      "expires": 1827063527.835269
+    },
+    {
+      "name": "mid",
+      "value": "awWTZgALAAEkjJmhaxhAy-f48Fsb",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "None",
+      "expires": 1830087527.835314
+    },
+    {
+      "name": "ps_l",
+      "value": "1",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "Lax",
+      "expires": 1830087528.246927
+    },
+    {
+      "name": "ps_n",
+      "value": "1",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "None",
+      "expires": 1830087528.247045
+    },
+    {
+      "name": "dpr",
+      "value": "1.25",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": false,
+      "sameSite": "None",
+      "expires": 1796132601
+    },
+    {
+      "name": "door",
+      "value": "new",
+      "domain": "www.pr.social",
+      "path": "/",
+      "secure": false,
+      "httpOnly": false,
+      "sameSite": "Lax",
+      "expires": 1795613928.752832
+    },
+    {
+      "name": "csrftoken",
+      "value": "J3Fb4byK5SNnXUnQxNcljm405sPSGukJ",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": false,
+      "expires": 1830087897.883238
+    },
+    {
+      "name": "ds_user_id",
+      "value": "79861855412",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": false,
+      "sameSite": "None",
+      "expires": 1803303897.88349
+    },
+    {
+      "name": "sessionid",
+      "value": "79861855412%3AY4SwQGoutrMxuQ%3A1%3AAYmVCaUeplXfJ2wFdJ2rjRnUUQR4JmT-SrYbs_Ql7w",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "None",
+      "expires": 1827063610.36041
+    },
+    {
+      "name": "wd",
+      "value": "1536x776",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": false,
+      "sameSite": "Lax",
+      "expires": 1796132608
+    },
+    {
+      "name": "token",
+      "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6MzY4MzQ3LCJyb2xlIjoidXNlciIsInR2IjoxLCJpYXQiOjE3OTU1Mjc4MzYsImV4cCI6MTc5NjEzMjYzNn0.4v50Hv7VGmPW370mUCGj4xIgbngJ4xQ6KoFTJaWV24o",
+      "domain": "www.pr.social",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "Strict",
+      "expires": 1796132637.955239
+    },
+    {
+      "name": "door",
+      "value": "new",
+      "domain": "pr.social",
+      "path": "/",
+      "secure": false,
+      "httpOnly": false,
+      "sameSite": "Lax",
+      "expires": 1795614272.970899
+    },
+    {
+      "name": "rur",
+      "value": "PRN%2C17841479902382731%2C1796737497%3A01ffbea0ecd4734b4311ec575ede30a9f4040a17f265a1316432e216fd2628b66cb33d5e",
+      "domain": ".instagram.com",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "Lax"
+    }
+  ],
+  "local_storage": {
+    "pr-user-cache-v1": "{\"id\":368347,\"email\":\"everyday.koala.wkch@hidingpost.net\",\"username\":\"modal04\",\"balance\":0,\"role\":\"user\",\"ref_code\":\"fdea52d0\",\"cabinet\":[\"dashboard\",\"tasks\",\"premium\",\"my-tasks\",\"wallet\",\"leaderboard\",\"tools\",\"referrals\",\"profile\",\"support\",\"orders\",\"create-order\"],\"cabinet_back\":false}",
+    "pr-social-lang": "en",
+    "userMode": "worker"
+  }
+}

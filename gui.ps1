@@ -1,4 +1,4 @@
-﻿# Lightweight Web Management Interface for PR.Social Multi-Worker Engine
+# Lightweight Web Management Interface for PR.Social Multi-Worker Engine
 # Runs a zero-dependency local web server on http://127.0.0.1:8889
 
 Add-Type -AssemblyName System.Windows.Forms
@@ -262,18 +262,16 @@ function Launch-WorkerChrome([int]$workerId, [int]$perBatch = 2) {
         "--user-data-dir=`"$profile`"",
         "--window-position=$pos",
         "--window-size=$size",
-        "--disable-blink-features=AutomationControlled",
         "--disable-features=IsolateOrigins,site-per-process",
         "--disable-infobars",
-        "--flag-switches-begin", "--flag-switches-end",
         "--disable-background-timer-throttling",
         "--disable-backgrounding-occluded-windows",
         "--disable-renderer-backgrounding",
         "--no-first-run",
         "--no-default-browser-check",
         "--js-flags=--max-old-space-size=512",
-        "--disk-cache-size=10485760",
-        "--media-cache-size=10485760",
+        "--disk-cache-size=52428800",
+        "--media-cache-size=20971520",
         "--disable-extensions",
         "--disable-component-update",
         "--disable-sync",
@@ -283,7 +281,6 @@ function Launch-WorkerChrome([int]$workerId, [int]$perBatch = 2) {
         "--disable-speech-api",
         "--disable-breakpad",
         "--disable-domain-reliability",
-        "--disable-gpu",
         "https://www.instagram.com",
         "https://www.pr.social/tasks"
     )

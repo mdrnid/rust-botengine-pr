@@ -515,12 +515,8 @@ pub fn build_chrome_launch_args(
         format!("--user-data-dir={}", profile.display()),
         format!("--window-position={x},{y}"),
         format!("--window-size={w},{h}"),
-        format!("--user-agent={}", machine.user_agent),
-        "--disable-blink-features=AutomationControlled".into(),
         "--disable-features=IsolateOrigins,site-per-process".into(),
         "--disable-infobars".into(),
-        "--flag-switches-begin".into(),
-        "--flag-switches-end".into(),
         "--disable-background-timer-throttling".into(),
         "--disable-backgrounding-occluded-windows".into(),
         "--disable-renderer-backgrounding".into(),
@@ -538,8 +534,6 @@ pub fn build_chrome_launch_args(
         "--disable-speech-api".into(),
         "--disable-breakpad".into(),
         "--disable-domain-reliability".into(),
-        "--no-sandbox".into(),
-        "--disable-dev-shm-usage".into(),
     ];
 
     if let Some(proxy) = proxy_server {
@@ -1055,27 +1049,29 @@ pub async fn run_batch_system(
                             }
                         });
 
-                        if other_ready {
+                        if remaining > 15 && other_ready {
                             crate::tui::set_banner(format!("Smart Skip Batch #{bid} (sisa cooldown {:.1}m)", remaining as f64 / 60.0));
                             continue;
                         } else {
                             let mut shortest_bid = bid;
                             let mut shortest_remaining = remaining;
 
-                            for other in &batches {
-                                let has_enabled = other.slot_worker_ids.iter().any(|&s| *replacements.get(&s).unwrap_or(&s) > 0);
-                                if !has_enabled {
-                                    continue;
-                                }
-                                if let Some(other_deadline) = other.cooldown_until {
-                                    let rem = if other_deadline > Instant::now() {
-                                        (other_deadline - Instant::now()).as_secs()
-                                    } else {
-                                        0
-                                    };
-                                    if rem < shortest_remaining {
-                                        shortest_remaining = rem;
-                                        shortest_bid = other.batch_id;
+                            if remaining > 15 {
+                                for other in &batches {
+                                    let has_enabled = other.slot_worker_ids.iter().any(|&s| *replacements.get(&s).unwrap_or(&s) > 0);
+                                    if !has_enabled {
+                                        continue;
+                                    }
+                                    if let Some(other_deadline) = other.cooldown_until {
+                                        let rem = if other_deadline > Instant::now() {
+                                            (other_deadline - Instant::now()).as_secs()
+                                        } else {
+                                            0
+                                        };
+                                        if rem < shortest_remaining {
+                                            shortest_remaining = rem;
+                                            shortest_bid = other.batch_id;
+                                        }
                                     }
                                 }
                             }
@@ -1090,7 +1086,12 @@ pub async fn run_batch_system(
                                 .filter(|&&(w, _)| !paused_in_session.contains(&w))
                                 .map(|&(w, _)| w)
                                 .collect();
-                            crate::tui::set_banner(format!("Semua batch cooldown. Menunggu Batch #{bid} ({:.1}m)", shortest_remaining as f64 / 60.0));
+                            let msg = if remaining <= 15 {
+                                format!("Menunggu sisa break Batch #{bid} ({remaining}d)")
+                            } else {
+                                format!("Semua batch cooldown. Menunggu Batch #{bid} ({:.1}m)", shortest_remaining as f64 / 60.0)
+                            };
+                            crate::tui::set_banner(msg);
                             let was_interrupted = countdown_display(bid, &wait_wids, shortest_remaining, 15).await;
                             if was_interrupted {
                                 crate::tui::set_banner(format!("Cooldown Batch #{bid} dibatalkan (auto-resume)"));
@@ -1234,10 +1235,7 @@ pub async fn run_batch_system(
 
                 let handle = tokio::spawn(async move {
                     let res = match SocialAutomation::connect(worker_id, &endpoint, 1, 2, 0, true, background_mode).await {
-                        Ok(mut runner) => {
-                            runner.skip_ten_task_cooldown = true;
-                            runner.run_loop(Some(tasks), None).await
-                        }
+                        Ok(mut runner) => runner.run_loop(Some(tasks), None).await,
                         Err(e) => {
                             crate::tui::update_worker(worker_id, None, Some("ERROR"), None, Some(&format!("Connect gagal: {e:#}")));
                             Err(e)
@@ -1344,13 +1342,7 @@ pub async fn run_batch_system(
                 crate::tui::set_banner(format!("Batch #{bid}: PR.Social masih delay, tidur sementara ({:.1}m) hingga giliran berikutnya", cd_secs as f64 / 60.0));
                 batches[b_idx].cooldown_until = Some(Instant::now() + Duration::from_secs(cd_secs));
             } else if let Some(details) = safety_break_encountered {
-                let mut remaining_sec = details.remaining_seconds;
-                if remaining_sec == 0 {
-                    remaining_sec = 38 * 60;
-                }
-
-                let jitter = rand::rng().random_range(min_break_jitter..=max_break_jitter);
-                let total_wait = remaining_sec + jitter;
+                let total_wait = compute_safety_break_wait_secs(&details, min_break_jitter, max_break_jitter);
 
                 batches[b_idx].cooldown_until = Some(Instant::now() + Duration::from_secs(total_wait));
                 crate::tui::set_banner(format!("Batch #{bid}: Safety break website, istirahat {:.1}m", total_wait as f64 / 60.0));
@@ -1415,12 +1407,32 @@ async fn countdown_display(bid: usize, worker_ids: &[usize], total_secs: u64, pr
     false
 }
 
+fn compute_safety_break_wait_secs(
+    details: &SafetyBreakDetails,
+    min_break_jitter: u64,
+    max_break_jitter: u64,
+) -> u64 {
+    let (lo, hi) = if min_break_jitter <= max_break_jitter {
+        (min_break_jitter, max_break_jitter)
+    } else {
+        (max_break_jitter, min_break_jitter)
+    };
+    let jitter = if lo == hi { lo } else { rand::rng().random_range(lo..=hi) };
+    let parsed_zero = crate::social_task::parse_duration_text(&details.display_duration) == Some(0);
+    let base_secs = if details.remaining_seconds > 0 || parsed_zero {
+        details.remaining_seconds
+    } else {
+        15 * 60
+    };
+    base_secs + jitter
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn build_chrome_launch_args_applies_proxy_webrtc_guard_and_machine_ua() {
+    fn build_chrome_launch_args_applies_proxy_webrtc_guard_without_ua_spoofing() {
         let machine = crate::machine_profile::build_machine_identity(
             2,
             Some("Asia/Jakarta".into()),
@@ -1438,10 +1450,39 @@ mod tests {
         assert!(args.iter().any(|a| a == "--proxy-server=http://127.0.0.1:45678"));
         assert!(args.iter().any(|a| a == "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"));
         assert!(args.iter().any(|a| a == "--lang=id-ID"));
-        assert!(args.iter().any(|a| a == &format!("--user-agent={}", machine.user_agent)));
+        assert!(!args.iter().any(|a| a.starts_with("--user-agent=")));
+        assert!(!args.iter().any(|a| a == "--no-sandbox" || a.contains("AutomationControlled")));
 
         let direct_args = build_chrome_launch_args(1, 9222, 0, 2, &machine, None);
         assert!(!direct_args.iter().any(|a| a.starts_with("--proxy-server=")));
         assert!(!direct_args.iter().any(|a| a.starts_with("--force-webrtc-ip-handling-policy=")));
+    }
+
+    #[test]
+    fn compute_safety_break_wait_respects_zero_duration_and_bounded_fallback() {
+        let zero_break = SafetyBreakDetails {
+            detected: true,
+            until_ms: None,
+            display_duration: "0s".into(),
+            remaining_seconds: 0,
+        };
+        assert_eq!(compute_safety_break_wait_secs(&zero_break, 3, 3), 3);
+
+        let unparsed_break = SafetyBreakDetails {
+            detected: true,
+            until_ms: None,
+            display_duration: "".into(),
+            remaining_seconds: 0,
+        };
+        assert_eq!(compute_safety_break_wait_secs(&unparsed_break, 5, 5), 15 * 60 + 5);
+
+        let exact_break = SafetyBreakDetails {
+            detected: true,
+            until_ms: None,
+            display_duration: "04:10".into(),
+            remaining_seconds: 250,
+        };
+        let wait = compute_safety_break_wait_secs(&exact_break, 10, 3);
+        assert!((253..=260).contains(&wait));
     }
 }
