@@ -173,11 +173,13 @@ export async function sendNtfyNotifications(cfg, machineId, machineLabel, issues
       if (!resp.ok) {
         const text = await resp.text().catch(() => "");
         console.error(`[ntfy] HTTP ${resp.status} for ${issue.key}: ${text}`);
+        return { key: issue.key, ok: false, status: resp.status, error: text || `HTTP ${resp.status}` };
       }
-      return resp.ok;
+      return { key: issue.key, ok: true, status: resp.status, error: null };
     } catch (err) {
-      console.error(`[ntfy] push failed for ${issue.key}:`, err?.message || err);
-      return false;
+      const errMsg = err?.message || String(err);
+      console.error(`[ntfy] push failed for ${issue.key}:`, errMsg);
+      return { key: issue.key, ok: false, status: 0, error: errMsg };
     } finally {
       clearTimeout(timer);
     }
