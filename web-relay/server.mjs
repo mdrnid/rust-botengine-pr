@@ -33,7 +33,7 @@ function syncAndNotifyNodeAlerts(machineId, label, status) {
       const current = notifiedAlertsByMachine.get(machineId);
       if (!current) return;
       results.forEach((res, idx) => {
-        const ok = res.status === "fulfilled" && res.value === true;
+        const ok = res.status === "fulfilled" && res.value?.ok === true;
         if (!ok && toNotify[idx]) {
           current.delete(toNotify[idx].key);
         }

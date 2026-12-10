@@ -106,7 +106,7 @@ test("formatNtfyMessage and sendNtfyNotifications post expected headers and body
 
   const results = await sendNtfyNotifications(cfg, "laptop-2", "Laptop 2", [issue], fakeFetch);
   assert.equal(results.length, 1);
-  assert.equal(results[0].value, true);
+  assert.equal(results[0].value.ok, true);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, "https://ntfy.sh/my-secret-topic");
   assert.match(calls[0].init.body, /Worker #3 \(@ig_test\)/);

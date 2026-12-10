@@ -46,10 +46,10 @@ export class MonitorHub extends DurableObject {
     `);
   }
 
-  syncAndNotifyAlerts(machineId, label, status, nowUnix, originUrl) {
+  async syncAndNotifyAlerts(machineId, label, status, nowUnix, originUrl) {
     const ntfyCfg = readNtfyConfig(this.env, originUrl);
     if (!ntfyCfg.enabled) {
-      return;
+      return { enabled: false, sent: 0, failed: 0 };
     }
 
     const prevRows = this.ctx.storage.sql
@@ -76,22 +76,28 @@ export class MonitorHub extends DurableObject {
       );
     }
 
-    if (toNotify.length > 0) {
-      const notifyTask = sendNtfyNotifications(ntfyCfg, machineId, label, toNotify).then((results) => {
-        results.forEach((res, idx) => {
-          const ok = res.status === "fulfilled" && res.value === true;
-          if (!ok && toNotify[idx]) {
-            this.ctx.storage.sql.exec(
-              "DELETE FROM notified_alerts WHERE alert_key = ?1",
-              toNotify[idx].key
-            );
-          }
-        });
-      });
-      if (typeof this.ctx?.waitUntil === "function") {
-        this.ctx.waitUntil(notifyTask);
-      }
+    if (toNotify.length === 0) {
+      return { enabled: true, sent: 0, failed: 0 };
     }
+
+    const results = await sendNtfyNotifications(ntfyCfg, machineId, label, toNotify);
+    let sent = 0;
+    let failed = 0;
+    results.forEach((res, idx) => {
+      const val = res.status === "fulfilled" ? res.value : null;
+      if (val?.ok) {
+        sent += 1;
+      } else {
+        failed += 1;
+        if (toNotify[idx]) {
+          this.ctx.storage.sql.exec(
+            "DELETE FROM notified_alerts WHERE alert_key = ?1",
+            toNotify[idx].key
+          );
+        }
+      }
+    });
+    return { enabled: true, sent, failed };
   }
 
   async fetch(request) {
@@ -125,8 +131,14 @@ export class MonitorHub extends DurableObject {
           nowUnix,
           JSON.stringify(body.status)
         );
-        this.syncAndNotifyAlerts(machineId, label, body.status, nowUnix, url.origin);
-        return jsonResponse({ ok: true, machine_id: machineId });
+        const ntfy = await this.syncAndNotifyAlerts(
+          machineId,
+          label,
+          body.status,
+          nowUnix,
+          url.origin
+        );
+        return jsonResponse({ ok: true, machine_id: machineId, ntfy });
       } catch (err) {
         return jsonResponse({ ok: false, error: err?.message || "Invalid JSON" }, 400);
       }
@@ -162,7 +174,13 @@ export default {
     }
 
     if (request.method === "GET" && url.pathname === "/health") {
-      return jsonResponse({ ok: true });
+      const ntfyCfg = readNtfyConfig(env, url.origin);
+      return jsonResponse({
+        ok: true,
+        ntfy_enabled: ntfyCfg.enabled,
+        ntfy_url: ntfyCfg.baseUrl,
+        notify_types: Array.from(ntfyCfg.notifyTypes),
+      });
     }
 
     if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
@@ -175,11 +193,39 @@ export default {
       });
     }
 
-    if (url.pathname === "/api/ingest") {
+    if (url.pathname === "/api/ingest" || url.pathname === "/api/test-ntfy") {
       const token = (env.MONITOR_TOKEN || "").trim();
       if (token && (request.headers.get("authorization") || "") !== `Bearer ${token}`) {
         return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
       }
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/test-ntfy") {
+      const ntfyCfg = readNtfyConfig(env, url.origin);
+      if (!ntfyCfg.enabled) {
+        return jsonResponse(
+          { ok: false, error: "NTFY_TOPIC secret is not configured on Worker" },
+          400
+        );
+      }
+      const results = await sendNtfyNotifications(ntfyCfg, "test-worker", "Cloud Monitor Test", [
+        {
+          key: "test:w:1:checkpoint",
+          kind: "checkpoint",
+          workerId: 1,
+          batchId: 1,
+          igUsername: "test_account",
+          alertType: "Test Notification",
+          message: "Notifikasi ntfy dari Cloudflare Worker berhasil terhubung.",
+          timestamp: new Date().toISOString(),
+        },
+      ]);
+      const first = results[0]?.status === "fulfilled" ? results[0].value : null;
+      return jsonResponse({
+        ok: Boolean(first?.ok),
+        status: first?.status ?? 0,
+        error: first?.error ?? null,
+      }, first?.ok ? 200 : 502);
     }
 
     if (url.pathname === "/api/ingest" || url.pathname === "/api/status") {
