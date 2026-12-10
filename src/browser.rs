@@ -3,6 +3,8 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use std::time::Duration;
 
+pub const IG_VIDEO_BLOCK_PATTERNS: &[&str] = &["*.mp4*", "*.m4s*", "*.m4v*", "*.webm*"];
+
 pub struct Browser {
     pub cdp: CdpClient,
 }
@@ -50,7 +52,24 @@ impl Browser {
         let cdp = CdpClient::connect(ws).await?;
         cdp.command("Page.enable", serde_json::json!({})).await?;
         cdp.command("Runtime.enable", serde_json::json!({})).await?;
+        let _ = cdp.command("Network.enable", serde_json::json!({})).await;
         Ok(Self { cdp })
+    }
+
+    pub async fn connect_for_worker(endpoint: &str, target_filter: Option<&str>, worker_id: usize) -> Result<Self> {
+        let browser = Self::connect(endpoint, target_filter).await?;
+        browser.cdp.set_worker_id(worker_id);
+        Ok(browser)
+    }
+
+    pub async fn block_video_urls(&self) -> Result<()> {
+        self.cdp
+            .command(
+                "Network.setBlockedURLs",
+                serde_json::json!({ "urls": IG_VIDEO_BLOCK_PATTERNS }),
+            )
+            .await?;
+        Ok(())
     }
 
     pub async fn evaluate(&self, expression: &str) -> Result<Value> {
@@ -108,7 +127,16 @@ impl Browser {
     }
 
     pub async fn ensure_tab(endpoint: &str, target_filter: &str, default_url: &str) -> Result<Self> {
-        if let Ok(browser) = Self::connect(endpoint, Some(target_filter)).await {
+        Self::ensure_tab_for_worker(endpoint, target_filter, default_url, 0).await
+    }
+
+    pub async fn ensure_tab_for_worker(
+        endpoint: &str,
+        target_filter: &str,
+        default_url: &str,
+        worker_id: usize,
+    ) -> Result<Self> {
+        if let Ok(browser) = Self::connect_for_worker(endpoint, Some(target_filter), worker_id).await {
             return Ok(browser);
         }
 
@@ -120,11 +148,23 @@ impl Browser {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(600)).await;
-            if let Ok(browser) = Self::connect(endpoint, Some(target_filter)).await {
+            if let Ok(browser) = Self::connect_for_worker(endpoint, Some(target_filter), worker_id).await {
                 return Ok(browser);
             }
         }
 
-        Self::connect(endpoint, Some(target_filter)).await
+        Self::connect_for_worker(endpoint, Some(target_filter), worker_id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IG_VIDEO_BLOCK_PATTERNS;
+
+    #[test]
+    fn ig_video_block_patterns_cover_common_streaming_containers() {
+        assert!(IG_VIDEO_BLOCK_PATTERNS.contains(&"*.mp4*"));
+        assert!(IG_VIDEO_BLOCK_PATTERNS.contains(&"*.m4s*"));
+        assert!(IG_VIDEO_BLOCK_PATTERNS.contains(&"*.webm*"));
     }
 }

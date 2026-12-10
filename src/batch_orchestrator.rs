@@ -509,10 +509,16 @@ pub fn build_chrome_launch_args(
         (col * 480, row * 440, 475, 430)
     };
 
+    let cache_dir = std::env::current_dir()
+        .unwrap_or_else(|_| std::path::PathBuf::from("."))
+        .join(".chrome-cache")
+        .join(format!("worker-{worker_id}"));
+
     let mut args = vec![
         format!("--remote-debugging-port={port}"),
         "--remote-debugging-address=127.0.0.1".into(),
         format!("--user-data-dir={}", profile.display()),
+        format!("--disk-cache-dir={}", cache_dir.display()),
         format!("--window-position={x},{y}"),
         format!("--window-size={w},{h}"),
         "--disable-features=IsolateOrigins,site-per-process".into(),
@@ -523,8 +529,9 @@ pub fn build_chrome_launch_args(
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
         "--js-flags=--max-old-space-size=512".into(),
-        "--disk-cache-size=52428800".into(),
+        "--disk-cache-size=209715200".into(),
         "--media-cache-size=20971520".into(),
+        "--autoplay-policy=document-user-activation-required".into(),
         "--disable-extensions".into(),
         "--disable-component-update".into(),
         "--disable-sync".into(),
@@ -553,7 +560,7 @@ pub fn build_chrome_launch_args(
     #[cfg(not(windows))]
     args.push("--disable-gpu".into());
 
-    args.push("https://www.instagram.com".into());
+    args.push("https://www.instagram.com/accounts/edit/".into());
     args.push("https://www.pr.social/tasks".into());
     args
 }
@@ -583,6 +590,13 @@ pub fn launch_worker_chrome(
     } else {
         0
     };
+
+    ensure_ig_images_blocked_in_profile(&get_worker_profile(worker_id));
+    let cache_dir = std::env::current_dir()
+        .unwrap_or_else(|_| std::path::PathBuf::from("."))
+        .join(".chrome-cache")
+        .join(format!("worker-{worker_id}"));
+    let _ = std::fs::create_dir_all(&cache_dir);
 
     let child = std::process::Command::new(chrome_path)
         .args(&args)
@@ -1251,6 +1265,7 @@ pub async fn run_batch_system(
 
             // 5. Analisis hasil kerja batch ini
             let mut safety_break_encountered: Option<SafetyBreakDetails> = None;
+            let mut follows_checking_count = 0;
             let mut account_not_found_count = 0;
             let mut checkpoint_count = 0;
             let mut suspended_count = 0;
@@ -1261,6 +1276,13 @@ pub async fn run_batch_system(
                 match res {
                     Ok((_wid, Ok(LoopResult::Completed(count)))) => {
                         batch_tasks_done += count;
+                    }
+                    Ok((wid, Ok(LoopResult::FollowsBeingChecked(count)))) => {
+                        batch_tasks_done += count;
+                        follows_checking_count += 1;
+                        crate::tui::batch_log(format!(
+                            "[Batch #{bid}] Worker #{wid} selesai ({count} task, PR.Social checking follows) — menunggu worker lain di batch ini"
+                        ));
                     }
                     Ok((_wid, Ok(LoopResult::SafetyBreak(details)))) => {
                         safety_break_encountered = Some(details);
@@ -1329,6 +1351,16 @@ pub async fn run_batch_system(
             batches[b_idx].total_tasks += batch_tasks_done;
             batches[b_idx].runs_completed += 1;
 
+            let snap = crate::cdp::traffic_snapshot();
+            crate::tui::batch_log(format!(
+                "[Batch #{bid}] Data sesi total: {} (IG: {} | Vid: {} | Img: {} | PR: {})",
+                crate::cdp::format_bytes(snap.summary.total_bytes),
+                crate::cdp::format_bytes(snap.summary.ig_bytes),
+                crate::cdp::format_bytes(snap.summary.media_bytes),
+                crate::cdp::format_bytes(snap.summary.image_bytes),
+                crate::cdp::format_bytes(snap.summary.pr_bytes),
+            ));
+
             if checkpoint_count > 0 && (checkpoint_count >= total_online || batch_tasks_done == 0) {
                 let cd_secs = 1200 + rand::rng().random_range(60..=180);
                 crate::tui::set_banner(format!("Batch #{bid}: IG Checkpoint terdeteksi, istirahat {:.1}m", cd_secs as f64 / 60.0));
@@ -1340,6 +1372,10 @@ pub async fn run_batch_system(
             } else if (account_not_found_count >= total_online && total_online > 0) || (account_not_found_count > 0 && batch_tasks_done == 0) {
                 let cd_secs = 180 + rand::rng().random_range(15..=45);
                 crate::tui::set_banner(format!("Batch #{bid}: PR.Social masih delay, tidur sementara ({:.1}m) hingga giliran berikutnya", cd_secs as f64 / 60.0));
+                batches[b_idx].cooldown_until = Some(Instant::now() + Duration::from_secs(cd_secs));
+            } else if (follows_checking_count >= total_online && total_online > 0) || (follows_checking_count > 0 && batch_tasks_done == 0) {
+                let cd_secs = 180 + rand::rng().random_range(15..=45);
+                crate::tui::set_banner(format!("Batch #{bid}: PR.Social sedang memeriksa follow, tunggu ({:.1}m) hingga giliran berikutnya", cd_secs as f64 / 60.0));
                 batches[b_idx].cooldown_until = Some(Instant::now() + Duration::from_secs(cd_secs));
             } else if let Some(details) = safety_break_encountered {
                 let total_wait = compute_safety_break_wait_secs(&details, min_break_jitter, max_break_jitter);
@@ -1407,6 +1443,77 @@ async fn countdown_display(bid: usize, worker_ids: &[usize], total_secs: u64, pr
     false
 }
 
+fn apply_ig_images_block_pref(prefs: &mut serde_json::Value) -> bool {
+    let Some(root) = prefs.as_object_mut() else {
+        return false;
+    };
+    let profile = root.entry("profile").or_insert_with(|| serde_json::json!({}));
+    let Some(profile_obj) = profile.as_object_mut() else {
+        return false;
+    };
+    let cs = profile_obj
+        .entry("content_settings")
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(cs_obj) = cs.as_object_mut() else {
+        return false;
+    };
+    let exc = cs_obj
+        .entry("exceptions")
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(exc_obj) = exc.as_object_mut() else {
+        return false;
+    };
+    let images = exc_obj
+        .entry("images")
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(images_obj) = images.as_object_mut() else {
+        return false;
+    };
+
+    let mut changed = false;
+
+    let already_blocked = images_obj
+        .get("[*.]instagram.com,*")
+        .and_then(|v| v.get("setting"))
+        .and_then(|v| v.as_i64())
+        == Some(2);
+    if !already_blocked {
+        images_obj.insert(
+            "[*.]instagram.com,*".to_string(),
+            serde_json::json!({
+                "last_modified": "13441000000000000",
+                "setting": 2
+            }),
+        );
+        changed = true;
+    }
+
+    let net = root.entry("net").or_insert_with(|| serde_json::json!({}));
+    if let Some(net_obj) = net.as_object_mut() {
+        if net_obj.get("network_prediction_options").and_then(|v| v.as_i64()) != Some(2) {
+            net_obj.insert("network_prediction_options".to_string(), serde_json::json!(2));
+            changed = true;
+        }
+    }
+
+    changed
+}
+
+fn ensure_ig_images_blocked_in_profile(profile_dir: &std::path::Path) {
+    let pref_path = profile_dir.join("Default").join("Preferences");
+    let Ok(raw) = std::fs::read_to_string(&pref_path) else {
+        return;
+    };
+    let Ok(mut prefs) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    if apply_ig_images_block_pref(&mut prefs) {
+        if let Ok(updated) = serde_json::to_string(&prefs) {
+            let _ = std::fs::write(&pref_path, updated);
+        }
+    }
+}
+
 fn compute_safety_break_wait_secs(
     details: &SafetyBreakDetails,
     min_break_jitter: u64,
@@ -1450,6 +1557,9 @@ mod tests {
         assert!(args.iter().any(|a| a == "--proxy-server=http://127.0.0.1:45678"));
         assert!(args.iter().any(|a| a == "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"));
         assert!(args.iter().any(|a| a == "--lang=id-ID"));
+        assert!(args.iter().any(|a| a == "--disk-cache-size=209715200"));
+        assert!(args.iter().any(|a| a.starts_with("--disk-cache-dir=") && a.contains("worker-3")));
+        assert!(args.iter().any(|a| a == "--autoplay-policy=document-user-activation-required"));
         assert!(!args.iter().any(|a| a.starts_with("--user-agent=")));
         assert!(!args.iter().any(|a| a == "--no-sandbox" || a.contains("AutomationControlled")));
 
@@ -1484,5 +1594,31 @@ mod tests {
         };
         let wait = compute_safety_break_wait_secs(&exact_break, 10, 3);
         assert!((253..=260).contains(&wait));
+    }
+
+    #[test]
+    fn apply_ig_images_block_pref_sets_rule_once_and_preserves_other_prefs() {
+        let mut prefs = serde_json::json!({
+            "profile": {
+                "name": "Worker",
+                "content_settings": {
+                    "exceptions": {
+                        "notifications": { "https://www.pr.social:443,*": { "setting": 1 } }
+                    }
+                }
+            }
+        });
+        assert!(apply_ig_images_block_pref(&mut prefs));
+        assert_eq!(
+            prefs["profile"]["content_settings"]["exceptions"]["images"]["[*.]instagram.com,*"]["setting"],
+            2
+        );
+        assert_eq!(prefs["net"]["network_prediction_options"], 2);
+        assert_eq!(
+            prefs["profile"]["content_settings"]["exceptions"]["notifications"]["https://www.pr.social:443,*"]["setting"],
+            1
+        );
+        // Second call is a no-op
+        assert!(!apply_ig_images_block_pref(&mut prefs));
     }
 }

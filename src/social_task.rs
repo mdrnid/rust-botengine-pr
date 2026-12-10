@@ -39,6 +39,7 @@ enum FollowOutcome {
 #[derive(Debug, Clone)]
 pub enum LoopResult {
     Completed(usize),
+    FollowsBeingChecked(usize),
     SafetyBreak(SafetyBreakDetails),
     AccountNotFound(String),
     InstagramCheckpoint(String),
@@ -88,19 +89,20 @@ impl SocialAutomation {
         }
 
         crate::tui::worker_log(worker_id, format!("Menghubungkan tab PR.Social di {endpoint}..."));
-        let pr_browser = Browser::connect(endpoint, Some("pr.social")).await
+        let pr_browser = Browser::connect_for_worker(endpoint, Some("pr.social"), worker_id).await
             .with_context(|| format!("[Worker #{worker_id}] Cannot find PR.Social tab on {endpoint}. Ensure PR.Social is open."))?;
 
         crate::tui::worker_log(worker_id, format!("Menyiapkan tab Instagram di {endpoint}..."));
         let ig_browser = if background_mode {
             let guard = crate::batch_orchestrator::win_zorder::begin_background_tab_switch(endpoint);
-            let res = Browser::ensure_tab(endpoint, "instagram.com", "https://www.instagram.com").await;
+            let res = Browser::ensure_tab_for_worker(endpoint, "instagram.com", "https://www.instagram.com/accounts/edit/", worker_id).await;
             guard.finish();
             res
         } else {
-            Browser::ensure_tab(endpoint, "instagram.com", "https://www.instagram.com").await
+            Browser::ensure_tab_for_worker(endpoint, "instagram.com", "https://www.instagram.com/accounts/edit/", worker_id).await
         }
         .with_context(|| format!("[Worker #{worker_id}] Cannot connect to Instagram tab on {endpoint}."))?;
+        let _ = ig_browser.block_video_urls().await;
 
         let ig_username = Self::fetch_ig_username(&ig_browser).await.unwrap_or_default();
         let ig_label = if !ig_username.is_empty() {
@@ -172,21 +174,24 @@ impl SocialAutomation {
     async fn recover_tab(&mut self, tab: ActiveTab) -> Result<()> {
         let (target_filter, default_url) = match tab {
             ActiveTab::PrSocial => ("pr.social", "https://www.pr.social/tasks"),
-            ActiveTab::Instagram => ("instagram.com", "https://www.instagram.com"),
+            ActiveTab::Instagram => ("instagram.com", "https://www.instagram.com/accounts/edit/"),
         };
 
         let browser = if self.background_mode {
             let guard = crate::batch_orchestrator::win_zorder::begin_background_tab_switch(&self.endpoint);
-            let res = Browser::ensure_tab(&self.endpoint, target_filter, default_url).await;
+            let res = Browser::ensure_tab_for_worker(&self.endpoint, target_filter, default_url, self.worker_id).await;
             guard.finish();
             res?
         } else {
-            Browser::ensure_tab(&self.endpoint, target_filter, default_url).await?
+            Browser::ensure_tab_for_worker(&self.endpoint, target_filter, default_url, self.worker_id).await?
         };
 
         match tab {
             ActiveTab::PrSocial => self.pr_browser = browser,
-            ActiveTab::Instagram => self.ig_browser = browser,
+            ActiveTab::Instagram => {
+                let _ = browser.block_video_urls().await;
+                self.ig_browser = browser;
+            }
         }
         self.active_tab = None;
         Ok(())
@@ -366,6 +371,22 @@ impl SocialAutomation {
                     let handle = short_ig_target(&info);
                     crate::tui::update_worker(wid, Some((completed, target_total)), Some("ACTIVE"), None, Some(&format!("OK {handle} ({dur}ms)")));
                     crate::tui::worker_log(wid, format!("[OK] Task #{completed} ({dur}ms): {info}"));
+                    if completed % 5 == 0 {
+                        let snap = crate::cdp::traffic_snapshot();
+                        let w_bytes = snap.by_worker.get(&wid).copied().unwrap_or(0);
+                        crate::tui::worker_log(
+                            wid,
+                            format!(
+                                "Data W#{wid}: {} | Total sesi: {} (IG {} | Vid {} | Img {} | PR {})",
+                                crate::cdp::format_bytes(w_bytes),
+                                crate::cdp::format_bytes(snap.summary.total_bytes),
+                                crate::cdp::format_bytes(snap.summary.ig_bytes),
+                                crate::cdp::format_bytes(snap.summary.media_bytes),
+                                crate::cdp::format_bytes(snap.summary.image_bytes),
+                                crate::cdp::format_bytes(snap.summary.pr_bytes),
+                            ),
+                        );
+                    }
 
                     if let Err(e) = self.logger.log_task(&TaskRecord {
                         timestamp: Local::now().to_rfc3339(),
@@ -408,6 +429,23 @@ impl SocialAutomation {
                     errors += 1;
                     let dur = task_start.elapsed().as_millis() as u64;
                     let err_msg = format!("{e:#}");
+
+                    if err_msg.contains("FOLLOWS_BEING_CHECKED") {
+                        crate::tui::update_worker(
+                            wid,
+                            Some((completed, target_total)),
+                            Some("DONE"),
+                            None,
+                            Some("PR cek follow — tunggu worker lain"),
+                        );
+                        crate::tui::worker_log(
+                            wid,
+                            format!("PR.Social 'Your follows are being checked' terdeteksi setelah {completed} task. Menyelesaikan worker ini dan menunggu worker lain di batch yang sama."),
+                        );
+                        let total_secs = session_start.elapsed().as_secs();
+                        let _ = self.logger.write_summary(completed, errors.saturating_sub(1), total_secs);
+                        return Ok(LoopResult::FollowsBeingChecked(completed));
+                    }
 
                     if err_msg.contains("SAFETY_BREAK_DETECTED") {
                         let details = self.check_safety_break_details().await.unwrap_or_default();
@@ -753,6 +791,7 @@ impl SocialAutomation {
 
         crate::tui::worker_log(wid, "Kembali ke PR.Social, klik Check...");
         self.focus_tab(ActiveTab::PrSocial).await?;
+        let _ = self.ig_browser.evaluate("(() => { try { window.stop(); document.querySelectorAll('video').forEach(v => v.pause()); } catch (_) {} })()").await;
         let return_wait = if self.fast_mode { 400 } else { rand::rng().random_range(700..=1500_u64) };
         tokio::time::sleep(Duration::from_millis(return_wait)).await;
 
@@ -809,6 +848,11 @@ impl SocialAutomation {
             // Check for "A break to keep your accounts safe"
             if (cleanText.includes('a break to keep your account') || cleanText.includes('a break to keep your accounts safe')) {
                 return { status: "account_safety_break" };
+            }
+
+            // Check for "Your follows are being checked"
+            if (cleanText.includes('your follows are being checked') || cleanText.includes('we are checking the follows you have sent')) {
+                return { status: "follows_being_checked" };
             }
 
             const isVisible = (el) => {
@@ -1091,6 +1135,9 @@ impl SocialAutomation {
                 "account_safety_break" => {
                     anyhow::bail!("SAFETY_BREAK_DETECTED: A break to keep your accounts safe");
                 }
+                "follows_being_checked" => {
+                    anyhow::bail!("FOLLOWS_BEING_CHECKED: Your follows are being checked");
+                }
                 "account_not_found" => {
                     anyhow::bail!("ACCOUNT_NOT_FOUND: We cannot find your Instagram account");
                 }
@@ -1169,10 +1216,11 @@ impl SocialAutomation {
                     continue;
                 }
                 "no_follow_tasks_available" => {
-                    crate::tui::worker_log(wid, "Hanya ada Like/Comment, reload feed...");
+                    crate::tui::worker_log(wid, "Hanya ada Like/Comment, tunggu sebelum reload feed...");
+                    tokio::time::sleep(Duration::from_millis(if self.fast_mode { 2500 } else { 3000 })).await;
                     let _ = self.pr_browser.navigate("https://www.pr.social/tasks").await;
                     self.ensure_background_zorder();
-                    tokio::time::sleep(Duration::from_millis(if self.fast_mode { 150 } else { 600 })).await;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                     continue;
                 }
                 _ => {
@@ -1740,8 +1788,8 @@ impl SocialAutomation {
                     .ok()
                     .and_then(|v| v.as_str().map(|s| s.to_string()))
                     .unwrap_or_else(|| "/".into());
-                if cur_path != "/" && !cur_path.is_empty() {
-                    let _ = self.ig_browser.navigate("https://www.instagram.com/").await;
+                if cur_path != "/" && !cur_path.starts_with("/accounts/edit") && !cur_path.is_empty() {
+                    let _ = self.ig_browser.navigate("https://www.instagram.com/accounts/edit/").await;
                     tokio::time::sleep(Duration::from_millis(800)).await;
                     return self.inspect_instagram_state().await.unwrap_or(IgPageState::Healthy);
                 }
@@ -1892,6 +1940,14 @@ pub async fn run_multi_workers(
                             Ok(LoopResult::Completed(_)) => {
                                 crate::tui::worker_log(worker_id, "Target task tercapai. Selesai!");
                                 break;
+                            }
+                            Ok(LoopResult::FollowsBeingChecked(_)) => {
+                                crate::tui::worker_log(worker_id, "PR.Social sedang memeriksa follow, tunggu 3 menit sebelum cek lagi...");
+                                countdown(worker_id, 180, 30).await;
+                                let _ = runner.focus_tab(ActiveTab::PrSocial).await;
+                                let _ = runner.pr_browser.navigate("https://www.pr.social/tasks").await;
+                                runner.ensure_background_zorder();
+                                tokio::time::sleep(Duration::from_millis(2000)).await;
                             }
                             Ok(LoopResult::SafetyBreak(details)) => {
                                 let mut remaining = details.remaining_seconds;
@@ -2424,6 +2480,8 @@ mod tests {
         assert!(src.contains("couldn't find your instagram"));
         assert!(src.contains("could not find your instagram"));
         assert!(src.contains("cannot find your instagram"));
+        assert!(src.contains("your follows are being checked"));
+        assert!(src.contains("we are checking the follows you have sent"));
     }
 
     #[test]

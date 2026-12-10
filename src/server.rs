@@ -285,6 +285,8 @@ pub struct WorkerCardInfo {
     pub last_task_url: String,
     pub last_task_status: String,
     pub last_task_dur_ms: u64,
+    #[serde(default)]
+    pub data_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -298,6 +300,8 @@ pub struct StatusResponse {
     pub workers: Vec<WorkerCardInfo>,
     pub recent_logs: Vec<serde_json::Value>,
     pub server_time: String,
+    #[serde(default)]
+    pub data_usage: crate::cdp::TrafficSummary,
 }
 
 const ALERTS_FILE: &str = "logs/verification_alerts.json";
@@ -866,11 +870,13 @@ pub async fn scan_status(port: u16) -> StatusResponse {
                 last_task_url,
                 last_task_status,
                 last_task_dur_ms,
+                data_bytes: crate::cdp::worker_traffic_bytes(wid),
             }
         }
     });
 
     let workers = futures_util::future::join_all(card_futures).await;
+    let traffic = crate::cdp::traffic_snapshot();
 
     let recent_alerts = load_alerts().await;
     let active_alerts: Vec<VerificationAlert> = recent_alerts.into_iter().filter(|a| !a.resolved).collect();
@@ -896,6 +902,7 @@ pub async fn scan_status(port: u16) -> StatusResponse {
         workers,
         recent_logs,
         server_time: Local::now().format("%H:%M:%S").to_string(),
+        data_usage: traffic.summary,
     }
 }
 
@@ -1376,6 +1383,9 @@ fn get_dashboard_html() -> &'static str {
                 <p>Pemantau Realtime Multi-Worker & Deteksi Verifikasi Akun IG</p>
             </div>
             <div class="pills">
+                <div class="pill">
+                    📊 <span id="data-usage-pill">Data: 0 B</span>
+                </div>
                 <div class="pill wifi" id="wifi-pill">
                     📶 WiFi: <span id="wifi-link">Memuat...</span>
                 </div>
@@ -1454,6 +1464,12 @@ fn get_dashboard_html() -> &'static str {
             
             if (data.wifi_url) {
                 document.getElementById('wifi-link').innerText = data.wifi_url;
+            }
+            if (data.data_usage) {
+                const du = data.data_usage;
+                const fmtB = (b) => b >= 1073741824 ? (b/1073741824).toFixed(2)+' GB' : (b >= 1048576 ? (b/1048576).toFixed(1)+' MB' : Math.round(b/1024)+' KB');
+                document.getElementById('data-usage-pill').innerText =
+                    `Data: ${fmtB(du.total_bytes || 0)} (IG ${fmtB(du.ig_bytes || 0)} | Vid ${fmtB(du.media_bytes || 0)} | Img ${fmtB(du.image_bytes || 0)} | PR ${fmtB(du.pr_bytes || 0)})`;
             }
 
             // 1. Render Alerts Section
@@ -1556,6 +1572,7 @@ fn get_dashboard_html() -> &'static str {
                             <div>Port Debug: <strong>${w.port}</strong></div>
                             <div>PR.Social: ${w.pr_ready ? '🟢 Siap' : '⚪ -'} | Instagram: ${w.ig_ready ? '🟢 Siap' : '⚪ -'}</div>
                             <div>Selesai: <strong>${w.tasks_completed} task</strong> &bull; Aktif: ${w.last_active}</div>
+                            <div>Data Sesi: <strong>${(() => { const b = w.data_bytes || 0; return b >= 1073741824 ? (b/1073741824).toFixed(2)+' GB' : (b >= 1048576 ? (b/1048576).toFixed(1)+' MB' : Math.round(b/1024)+' KB'); })()}</strong></div>
                         </div>
                         <div class="w-stats">
                             <span>Last: <span style="color:${w.last_task_status === 'success' ? '#10b981':'#f59e0b'}">${w.last_task_status}</span></span>

@@ -296,20 +296,30 @@ pub fn render_now() {
         format!("ALERT: {}", alert_items.join(" | "))
     };
 
-    let sep = "+-------+----------+---------+--------------+-----------------------+--------------------------------------+";
+    let traffic = crate::cdp::traffic_snapshot();
+    let sep = "+-------+----------+---------+-----------+--------------+-----------------------+--------------------------------------+";
     let mut out = String::with_capacity(2048);
     out.push_str("\x1B[H");
     out.push_str(&format!(
         "PR.Social Engine | Siklus #{cycle} | Web: {web_url} | Ketik 'l' + Enter: Full Log\x1B[K\n"
     ));
-    out.push_str(&format!("Info: {}\x1B[K\n", fit_col(&banner, 98)));
-    out.push_str(&format!("{}\x1B[K\n", fit_col(&alert_line, 104)));
+    out.push_str(&format!(
+        "Data Sesi: {} (IG: {} | Vid: {} | Img: {} | PR: {})\x1B[K\n",
+        crate::cdp::format_bytes(traffic.summary.total_bytes),
+        crate::cdp::format_bytes(traffic.summary.ig_bytes),
+        crate::cdp::format_bytes(traffic.summary.media_bytes),
+        crate::cdp::format_bytes(traffic.summary.image_bytes),
+        crate::cdp::format_bytes(traffic.summary.pr_bytes),
+    ));
+    out.push_str(&format!("Info: {}\x1B[K\n", fit_col(&banner, 108)));
+    out.push_str(&format!("{}\x1B[K\n", fit_col(&alert_line, 114)));
     out.push_str(&format!("{sep}\x1B[K\n"));
     out.push_str(&format!(
-        "| {} | {} | {} | {} | {} | {} |\x1B[K\n",
+        "| {} | {} | {} | {} | {} | {} | {} |\x1B[K\n",
         fit_col("Batch", 5),
         fit_col("Worker", 8),
         fit_col("Task", 7),
+        fit_col("Data", 9),
         fit_col("Status", 12),
         fit_col("IG", 21),
         fit_col("Log (Aktivitas Worker)", 36),
@@ -329,12 +339,19 @@ pub fn render_now() {
         } else {
             "-".to_string()
         };
+        let data_bytes = traffic.by_worker.get(&r.worker_id).copied().unwrap_or(0);
+        let data_col = if data_bytes > 0 {
+            crate::cdp::format_bytes(data_bytes)
+        } else {
+            "-".to_string()
+        };
 
         out.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} |\x1B[K\n",
+            "| {} | {} | {} | {} | {} | {} | {} |\x1B[K\n",
             fit_col(&batch_col, 5),
             fit_col(&worker_col, 8),
             fit_col(&task_col, 7),
+            fit_col(&data_col, 9),
             fit_col(&r.status, 12),
             fit_col(&r.ig_status, 21),
             fit_col(&r.last_log, 36),

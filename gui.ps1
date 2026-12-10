@@ -255,11 +255,14 @@ function Launch-WorkerChrome([int]$workerId, [int]$perBatch = 2) {
     $bounds = Get-WorkerWindowBounds -slotIdx $slotIdx -totalWorkers $batchSize
     $pos = "$($bounds.X),$($bounds.Y)"
     $size = "$($bounds.W),$($bounds.H)"
+    $cacheDir = Join-Path $PSScriptRoot ".chrome-cache\worker-$workerId"
+    if (!(Test-Path $cacheDir)) { New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null }
 
     Start-Process -FilePath $chromePath -ArgumentList @(
         "--remote-debugging-port=$port",
         "--remote-debugging-address=127.0.0.1",
         "--user-data-dir=`"$profile`"",
+        "--disk-cache-dir=`"$cacheDir`"",
         "--window-position=$pos",
         "--window-size=$size",
         "--disable-features=IsolateOrigins,site-per-process",
@@ -270,8 +273,9 @@ function Launch-WorkerChrome([int]$workerId, [int]$perBatch = 2) {
         "--no-first-run",
         "--no-default-browser-check",
         "--js-flags=--max-old-space-size=512",
-        "--disk-cache-size=52428800",
+        "--disk-cache-size=209715200",
         "--media-cache-size=20971520",
+        "--autoplay-policy=document-user-activation-required",
         "--disable-extensions",
         "--disable-component-update",
         "--disable-sync",

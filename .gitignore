@@ -10,6 +10,7 @@ logs/
 
 # Chrome profiles (protects local login sessions, cookies, tokens)
 .browser-automation-profile*
+.chrome-cache/
 profiles/
 
 # Environment variables & secrets
