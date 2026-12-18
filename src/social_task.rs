@@ -34,6 +34,29 @@ enum FollowOutcome {
     Followed,
     ActionRestricted,
     TargetUnavailable,
+    FollowButtonNotFound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrCheckResolution {
+    Completed,
+    StuckAfterChecks,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrCheckDomState {
+    NotLoggedIn(String),
+    CloudflareChallenge(String),
+    SafetyBreak,
+    FollowsBeingChecked,
+    AccountNotFound,
+    NextReady,
+    OpenThatTask,
+    CheckReady { too_fast: bool, text: String },
+    CheckPending,
+    ModalClosed,
+    WaitingNext,
+    ModalLoading,
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +95,7 @@ pub struct SocialAutomation {
     pub background_mode: bool,
     pub ig_username: String,
     active_tab: Option<ActiveTab>,
+    pending_unfinished_task: bool,
 }
 
 impl SocialAutomation {
@@ -136,6 +160,7 @@ impl SocialAutomation {
             background_mode,
             ig_username,
             active_tab: None,
+            pending_unfinished_task: false,
         };
 
         // Selalu aktifkan tab PR.Social agar tab yang terbuka sesuai dengan task yang dikerjakan;
@@ -298,6 +323,8 @@ impl SocialAutomation {
 
         let mut completed: usize = 0;
         let mut errors: usize = 0;
+        let mut consecutive_errors: usize = 0;
+        let mut consecutive_stuck_errors: usize = 0;
         let mut session_completed: usize = 0;
         let mut pr_missing_quick_reloads: u8 = 0;
         let mut pr_missing_waited_one_min: bool = false;
@@ -365,6 +392,9 @@ impl SocialAutomation {
                 Ok(info) => {
                     completed += 1;
                     session_completed += 1;
+                    consecutive_errors = 0;
+                    consecutive_stuck_errors = 0;
+                    self.pending_unfinished_task = false;
                     pr_missing_quick_reloads = 0;
                     pr_missing_waited_one_min = false;
                     let dur = task_start.elapsed().as_millis() as u64;
@@ -522,7 +552,10 @@ impl SocialAutomation {
                         return Ok(LoopResult::InstagramLoginRequired(detail));
                     }
 
-                    if !err_msg.contains("FOLLOW_BUTTON_NOT_FOUND") {
+                    if !err_msg.contains("FOLLOW_BUTTON_NOT_FOUND")
+                        && !err_msg.contains("PR_CHECK_STUCK")
+                        && !err_msg.contains("UNFINISHED_TASK_STUCK")
+                    {
                         match self.inspect_instagram_state().await {
                             Ok(IgPageState::Suspended(detail)) => {
                                 let ig_label = if self.ig_username.is_empty() {
@@ -650,6 +683,14 @@ impl SocialAutomation {
                         return Ok(LoopResult::NotLoggedIn("PR.Social redirected to /login".into()));
                     }
 
+                    consecutive_errors += 1;
+                    if err_msg.contains("PR_CHECK_STUCK") || err_msg.contains("UNFINISHED_TASK_STUCK") {
+                        self.pending_unfinished_task = true;
+                        consecutive_stuck_errors += 1;
+                    } else {
+                        consecutive_stuck_errors = 0;
+                    }
+
                     crate::tui::update_worker(wid, Some((completed, target_total)), Some("ERROR"), None, Some(&format!("Retry: {err_msg}")));
                     crate::tui::worker_log(wid, format!("[ERROR] Task gagal: {e:#}"));
 
@@ -663,6 +704,26 @@ impl SocialAutomation {
                         status: "error".into(),
                         error: Some(format!("{e:#}")),
                     });
+
+                    if consecutive_stuck_errors >= 3 {
+                        crate::tui::worker_log(
+                            wid,
+                            "Task PR.Social masih macet setelah 3x Check my follow. Menghentikan worker batch ini agar tidak loop terus.",
+                        );
+                        let total_secs = session_start.elapsed().as_secs();
+                        let _ = self.logger.write_summary(completed, errors, total_secs);
+                        return Err(e);
+                    }
+
+                    if consecutive_errors >= 8 {
+                        crate::tui::worker_log(
+                            wid,
+                            "Error berturut-turut mencapai 8x tanpa task selesai. Menghentikan worker batch ini agar tidak loop tanpa henti.",
+                        );
+                        let total_secs = session_start.elapsed().as_secs();
+                        let _ = self.logger.write_summary(completed, errors, total_secs);
+                        return Err(e);
+                    }
 
                     if err_msg.contains("closed connection") || err_msg.contains("CDP command") || err_msg.contains("WebSocket") || err_msg.contains("Target") {
                         crate::tui::worker_log(wid, "Koneksi tab terputus, memulihkan tab...");
@@ -751,18 +812,13 @@ impl SocialAutomation {
             IgPageState::ActionRestricted(detail) => {
                 crate::tui::worker_log(wid, format!("Peringatan IG saat buka profil ({detail}) — abaikan, lanjut Check my follow"));
                 let _ = self.dismiss_ig_restriction_dialog().await;
-                self.focus_tab(ActiveTab::PrSocial).await?;
-                let _ = self.click_check_my_follow().await;
-                if !self.try_click_next_task(12).await? {
-                    let _ = self.close_pr_task_modal_or_reload().await;
-                }
-                return Ok(target_url);
+                return self.finish_pr_task_with_check(&target_url, &format!("IG restricted ({detail})")).await;
             }
             IgPageState::Healthy | IgPageState::Loading => {}
         }
 
         if self.is_ig_target_unavailable().await.unwrap_or(false) {
-            return self.finish_unavailable_target_task(&target_url).await;
+            return self.finish_pr_task_with_check(&target_url, "Akun IG target tidak tersedia").await;
         }
 
         let scroll_amount = rand::rng().random_range(120.0..=220.0);
@@ -777,41 +833,54 @@ impl SocialAutomation {
         crate::tui::worker_log(wid, format!("Klik Follow {handle}"));
         let follow_outcome = self.click_instagram_follow().await?;
 
-        if matches!(follow_outcome, FollowOutcome::TargetUnavailable) {
-            return self.finish_unavailable_target_task(&target_url).await;
-        }
-
-        let check_jitter_ms = if matches!(follow_outcome, FollowOutcome::ActionRestricted) {
-            if self.fast_mode { 350 } else { 800 }
-        } else {
-            rand::rng().random_range(1500..=2500_u64)
+        let check_jitter_ms = match follow_outcome {
+            FollowOutcome::Followed => rand::rng().random_range(1500..=2500_u64),
+            FollowOutcome::ActionRestricted
+            | FollowOutcome::TargetUnavailable
+            | FollowOutcome::FollowButtonNotFound => {
+                if self.fast_mode { 350 } else { 800 }
+            }
         };
         crate::tui::worker_log(wid, format!("Jeda {:.1}s sebelum verifikasi...", check_jitter_ms as f64 / 1000.0));
         tokio::time::sleep(Duration::from_millis(check_jitter_ms)).await;
 
-        crate::tui::worker_log(wid, "Kembali ke PR.Social, klik Check...");
+        let reason = match follow_outcome {
+            FollowOutcome::Followed => "Follow selesai",
+            FollowOutcome::ActionRestricted => "IG restricted saat follow",
+            FollowOutcome::TargetUnavailable => "Target IG tidak tersedia",
+            FollowOutcome::FollowButtonNotFound => "Tombol Follow tidak ditemukan / akun restricted",
+        };
+        crate::tui::worker_log(wid, "Kembali ke PR.Social, klik Check my follow...");
+        self.finish_pr_task_with_check(&target_url, reason).await
+    }
+
+    async fn finish_pr_task_with_check(&mut self, target_url: &str, reason: &str) -> Result<String> {
+        let wid = self.worker_id;
         self.focus_tab(ActiveTab::PrSocial).await?;
-        let _ = self.ig_browser.evaluate("(() => { try { window.stop(); document.querySelectorAll('video').forEach(v => v.pause()); } catch (_) {} })()").await;
+        let _ = self.ig_browser.evaluate(
+            "(() => { try { window.stop(); document.querySelectorAll('video').forEach(v => v.pause()); } catch (_) {} })()"
+        ).await;
         let return_wait = if self.fast_mode { 400 } else { rand::rng().random_range(700..=1500_u64) };
         tokio::time::sleep(Duration::from_millis(return_wait)).await;
 
-        self.click_check_my_follow().await?;
-        match follow_outcome {
-            FollowOutcome::Followed => {
-                self.click_next_task().await?;
+        match self.complete_pr_task_via_check(reason).await? {
+            PrCheckResolution::Completed => {
+                self.pending_unfinished_task = false;
+                Ok(target_url.to_string())
             }
-            FollowOutcome::ActionRestricted | FollowOutcome::TargetUnavailable => {
-                if !self.try_click_next_task(12).await? {
-                    crate::tui::worker_log(wid, "Next task tidak muncul setelah Check my follow, kembali ke feed PR.Social untuk task berikutnya...");
-                    let _ = self.close_pr_task_modal_or_reload().await;
-                }
+            PrCheckResolution::StuckAfterChecks => {
+                crate::tui::worker_log(
+                    wid,
+                    format!("{reason}: Next task tidak muncul setelah Check my follow, tutup modal & reload feed PR.Social..."),
+                );
+                let _ = self.close_pr_task_modal_or_reload().await;
+                self.pending_unfinished_task = true;
+                anyhow::bail!("PR_CHECK_STUCK: Next task tidak muncul setelah Check my follow ({reason})")
             }
         }
-
-        Ok(target_url)
     }
 
-    async fn start_task_and_get_link(&self) -> Result<String> {
+    async fn start_task_and_get_link(&mut self) -> Result<String> {
         let wid = self.worker_id;
         let script = r#"
         (() => {
@@ -857,8 +926,10 @@ impl SocialAutomation {
 
             const isVisible = (el) => {
                 if (!el) return false;
+                const style = window.getComputedStyle(el);
+                if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
                 const rect = el.getBoundingClientRect();
-                return el.offsetParent !== null || (rect.width > 0 && rect.height > 0);
+                return (el.offsetParent !== null || style.position === 'fixed') && rect.width > 0 && rect.height > 0;
             };
 
             // Check for "We cannot/couldn't find your Instagram account" (hanya pada elemen yang terlihat di layar)
@@ -898,36 +969,39 @@ impl SocialAutomation {
             if (hasTaskInProgress) {
                 const btns = Array.from(document.querySelectorAll('button, a, .btn, .btn-p, [role="button"], span.btn'));
                 const openTaskBtn = btns.find(b => {
+                    if (!isVisible(b) || b.disabled) return false;
                     const t = (b.innerText || b.textContent || '').toLowerCase();
                     return t.includes('open that task') || t.includes('open task') || t.includes('open this task');
                 });
 
-                if (openTaskBtn && openTaskBtn.offsetParent !== null && !openTaskBtn.disabled) {
+                if (openTaskBtn) {
                     return { status: "clicked_open_that_task", rect: prepClick(openTaskBtn) };
                 }
             }
 
             // Check for "A little too fast"
-            const hasTooFast = rawHtml.includes('a little too fast') || cleanText.includes('a little too fast');
+            const hasTooFast = Array.from(document.querySelectorAll('h3, h2, h1, b, strong, p, div, span, .note, .warn, .alert')).some(el => {
+                if (!isVisible(el)) return false;
+                const t = (el.innerText || el.textContent || '').toLowerCase();
+                return t.includes('a little too fast');
+            });
             if (hasTooFast) {
                 return { status: "detected_too_fast" };
             }
 
             // Check "All places are taken" warning
             const noteWarn = document.querySelector('.note.warn, .note, div.warn');
-            const hasTakenWarning = (noteWarn && (noteWarn.innerText || '').toLowerCase().includes('all places are taken'))
-                || rawHtml.includes('all places are taken')
-                || rawHtml.includes('someone took the last place')
+            const hasTakenWarning = (noteWarn && isVisible(noteWarn) && (noteWarn.innerText || '').toLowerCase().includes('all places are taken'))
                 || cleanText.includes('all places are taken')
                 || cleanText.includes('someone took the last place');
 
             if (hasTakenWarning) {
-                let nextBtn = document.querySelector('button[data-go="next"], [data-go="next"]');
+                let nextBtn = Array.from(document.querySelectorAll('button[data-go="next"], [data-go="next"]')).find(isVisible);
                 if (!nextBtn) {
-                    const btns = Array.from(document.querySelectorAll('button, .btn-p'));
-                    nextBtn = btns.find(b => (b.innerText || '').toLowerCase().includes('next'));
+                    const btns = Array.from(document.querySelectorAll('button, .btn-p, [role="button"]'));
+                    nextBtn = btns.find(b => isVisible(b) && (b.innerText || '').toLowerCase().includes('next'));
                 }
-                if (nextBtn && nextBtn.offsetParent !== null && !nextBtn.disabled) {
+                if (nextBtn && !nextBtn.disabled) {
                     return { status: "places_taken_clicked_next", rect: prepClick(nextBtn) };
                 }
                 return { status: "places_taken_waiting_next" };
@@ -955,12 +1029,16 @@ impl SocialAutomation {
             }
 
             // 1. Cek tombol Next task (jika task lama sudah terverifikasi dan menunggu Next)
-            let nextBtn = document.querySelector('button[data-go="next"], [data-go="next"]');
+            let nextBtn = Array.from(document.querySelectorAll('button[data-go="next"], [data-go="next"]')).find(isVisible);
             if (!nextBtn) {
-                const btns = Array.from(document.querySelectorAll('button, .btn-p'));
-                nextBtn = btns.find(b => (b.innerText || '').toLowerCase().trim() === 'next');
+                const btns = Array.from(document.querySelectorAll('button, .btn-p, [role="button"]'));
+                nextBtn = btns.find(b => {
+                    if (!isVisible(b)) return false;
+                    const t = (b.innerText || '').toLowerCase().trim();
+                    return t === 'next' || t === 'next task';
+                });
             }
-            if (nextBtn && nextBtn.offsetParent !== null && !nextBtn.disabled) {
+            if (nextBtn && !nextBtn.disabled) {
                 return { status: "clicked_next_task", rect: prepClick(nextBtn) };
             }
 
@@ -1030,21 +1108,24 @@ impl SocialAutomation {
             }
 
             // 4. CADANGAN: Jika link tidak ditemukan sama sekali di modal, tetapi tombol Check my follow ada
-            let checkBtn = document.querySelector('button[data-go="apicheck"], [data-go="apicheck"]');
+            let checkBtn = Array.from(document.querySelectorAll('button[data-go="apicheck"], [data-go="apicheck"]')).find(isVisible);
             if (!checkBtn) {
-                const btns = Array.from(document.querySelectorAll('button, .btn-p'));
+                const btns = Array.from(document.querySelectorAll('button, .btn-p, [role="button"]'));
                 checkBtn = btns.find(b => {
-                    const t = (b.innerText || '').toLowerCase();
+                    if (!isVisible(b)) return false;
+                    const t = (b.innerText || '').trim().toLowerCase();
                     return t.includes('check my follow') || t.includes('check again');
                 });
             }
-            if (checkBtn && checkBtn.offsetParent !== null && !checkBtn.disabled) {
+            if (checkBtn && !checkBtn.disabled) {
                 return { status: "clicked_check_my_follow", text: (checkBtn.innerText || checkBtn.textContent || '').trim(), rect: prepClick(checkBtn) };
             }
 
             // 5. PROTEKSI PENTING: Jika modal task sedang terbuka, JANGAN klik baris di latar belakang feed!
-            const isModalOpen = document.querySelector('.tk-h, .modal, .popup, .tk-modal, .tk-box, [class*="modal"], button.xbtn[data-go="feed"]');
-            if (isModalOpen && isModalOpen.offsetParent !== null) {
+            const isModalOpen = Array.from(document.querySelectorAll(
+                '.tk-h, .tk-modal, .tk-box, button.xbtn[data-go="feed"], [data-go="start"], [data-go="apicheck"], [data-go="next"]'
+            )).some(isVisible);
+            if (isModalOpen) {
                 return { status: "waiting_modal", preview: "Modal task aktif sedang memuat..." };
             }
 
@@ -1111,6 +1192,11 @@ impl SocialAutomation {
         })()
         "#;
 
+        let mut resuming_unfinished = self.pending_unfinished_task;
+        let mut open_task_clicks: u8 = 0;
+        let mut waiting_modal_count: u8 = 0;
+        let mut check_resolve_attempts: u8 = 0;
+
         for _attempt in 1..=40 {
             let res = self.pr_browser.evaluate(script).await?;
             let status = res.get("status").and_then(Value::as_str).unwrap_or("waiting");
@@ -1125,6 +1211,29 @@ impl SocialAutomation {
                     anyhow::bail!("CLOUDFLARE_CHALLENGE: Terdeteksi proteksi Cloudflare / Bot Challenge di PR.Social ('{page_title}'). IP server diblokir oleh PR.Social.");
                 }
                 "found_link" => {
+                    if resuming_unfinished {
+                        crate::tui::worker_log(wid, "Task belum selesai terbuka — langsung tekan Check my follow tanpa buka ulang IG...");
+                        match self.complete_pr_task_via_check("Task belum selesai").await? {
+                            PrCheckResolution::Completed => {
+                                resuming_unfinished = false;
+                                self.pending_unfinished_task = false;
+                                check_resolve_attempts = 0;
+                                waiting_modal_count = 0;
+                                tokio::time::sleep(Duration::from_millis(if self.fast_mode { 300 } else { 700 })).await;
+                                continue;
+                            }
+                            PrCheckResolution::StuckAfterChecks => {
+                                check_resolve_attempts += 1;
+                                let _ = self.close_pr_task_modal_or_reload().await;
+                                if check_resolve_attempts >= 2 {
+                                    self.pending_unfinished_task = true;
+                                    anyhow::bail!("UNFINISHED_TASK_STUCK: Task tertunda tetap belum selesai setelah Check my follow");
+                                }
+                                tokio::time::sleep(Duration::from_millis(800)).await;
+                                continue;
+                            }
+                        }
+                    }
                     if let Some(link) = res.get("link").and_then(Value::as_str) {
                         if res.get("rect").is_some() {
                             let _ = self.click_pr_rect_or_fallback(&res).await;
@@ -1142,6 +1251,9 @@ impl SocialAutomation {
                     anyhow::bail!("ACCOUNT_NOT_FOUND: We cannot find your Instagram account");
                 }
                 "no_tasks_right_now" => {
+                    resuming_unfinished = false;
+                    self.pending_unfinished_task = false;
+                    waiting_modal_count = 0;
                     crate::tui::worker_log(wid, "Tidak ada task tersedia, reload feed...");
                     let _ = self.pr_browser.navigate("https://www.pr.social/tasks").await;
                     self.ensure_background_zorder();
@@ -1149,57 +1261,98 @@ impl SocialAutomation {
                     continue;
                 }
                 "clicked_open_that_task" => {
+                    open_task_clicks += 1;
+                    resuming_unfinished = true;
+                    waiting_modal_count = 0;
+                    if open_task_clicks > 3 {
+                        anyhow::bail!("UNFINISHED_TASK_STUCK: Gagal membuka task belum selesai setelah {open_task_clicks}x percobaan");
+                    }
                     self.click_pr_rect_or_fallback(&res).await?;
-                    crate::tui::worker_log(wid, "Task aktif lain terdeteksi, klik Open that task...");
-                    let wait = if self.fast_mode { 800 } else { 1500 };
+                    crate::tui::worker_log(wid, "Task belum selesai terdeteksi, klik Open that task -> lanjut Check my follow...");
+                    let wait = if self.fast_mode { 700 } else { 1400 };
                     tokio::time::sleep(Duration::from_millis(wait)).await;
                     continue;
                 }
-                "clicked_check_my_follow" => {
-                    self.click_pr_rect_or_fallback(&res).await?;
-                    let text = res.get("text").and_then(Value::as_str).unwrap_or("Check my follow");
-                    crate::tui::worker_log(wid, format!("Klik '{text}' pada task tertunda"));
-                    let wait = if self.fast_mode { 1200 } else { 2500 };
-                    tokio::time::sleep(Duration::from_millis(wait)).await;
-                    continue;
+                "clicked_check_my_follow" | "detected_too_fast" => {
+                    let label = if status == "detected_too_fast" {
+                        "A little too fast pada modal"
+                    } else {
+                        "Modal tanpa link IG"
+                    };
+                    match self.complete_pr_task_via_check(label).await? {
+                        PrCheckResolution::Completed => {
+                            resuming_unfinished = false;
+                            self.pending_unfinished_task = false;
+                            check_resolve_attempts = 0;
+                            waiting_modal_count = 0;
+                            tokio::time::sleep(Duration::from_millis(if self.fast_mode { 300 } else { 700 })).await;
+                            continue;
+                        }
+                        PrCheckResolution::StuckAfterChecks => {
+                            check_resolve_attempts += 1;
+                            let _ = self.close_pr_task_modal_or_reload().await;
+                            if check_resolve_attempts >= 2 {
+                                self.pending_unfinished_task = true;
+                                anyhow::bail!("UNFINISHED_TASK_STUCK: Check my follow tidak memunculkan Next task");
+                            }
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                            continue;
+                        }
+                    }
                 }
                 "clicked_next_task" => {
                     self.click_pr_rect_or_fallback(&res).await?;
+                    resuming_unfinished = false;
+                    self.pending_unfinished_task = false;
+                    waiting_modal_count = 0;
                     crate::tui::worker_log(wid, "Klik 'Next task' pada task tertunda");
-                    let wait = if self.fast_mode { 500 } else { 1200 };
+                    let wait = if self.fast_mode { 400 } else { 1000 };
                     tokio::time::sleep(Duration::from_millis(wait)).await;
                     continue;
                 }
                 "waiting_modal" => {
+                    waiting_modal_count += 1;
+                    if waiting_modal_count >= 10 {
+                        waiting_modal_count = 0;
+                        crate::tui::worker_log(wid, "Modal task macet memuat (10x), reload feed PR.Social...");
+                        let _ = self.pr_browser.navigate("https://www.pr.social/tasks").await;
+                        self.ensure_background_zorder();
+                        tokio::time::sleep(Duration::from_millis(if self.fast_mode { 400 } else { 1000 })).await;
+                        continue;
+                    }
                     crate::tui::worker_log(wid, "Menunggu modal task termuat...");
                     let wait = if self.fast_mode { 350 } else { 800 };
                     tokio::time::sleep(Duration::from_millis(wait)).await;
                     continue;
                 }
-                "detected_too_fast" => {
-                    let pre_delay = rand::rng().random_range(1000..=1500_u64);
-                    crate::tui::worker_log(wid, format!("'A little too fast', jeda {:.1}s...", pre_delay as f64 / 1000.0));
-                    tokio::time::sleep(Duration::from_millis(pre_delay)).await;
-                    self.dismiss_too_fast_if_present().await;
-                    continue;
-                }
                 "places_taken_clicked_next" => {
                     self.click_pr_rect_or_fallback(&res).await?;
+                    waiting_modal_count = 0;
                     crate::tui::worker_log(wid, "Slot task habis, lanjut Next...");
                     tokio::time::sleep(Duration::from_millis(if self.fast_mode { 300 } else { 1200 })).await;
                 }
                 "places_taken_waiting_next" => {
+                    waiting_modal_count += 1;
+                    if waiting_modal_count >= 10 {
+                        waiting_modal_count = 0;
+                        let _ = self.pr_browser.navigate("https://www.pr.social/tasks").await;
+                        self.ensure_background_zorder();
+                    }
                     crate::tui::worker_log(wid, "Slot habis, tunggu tombol Next...");
-                    tokio::time::sleep(Duration::from_millis(if self.fast_mode { 200 } else { 500 })).await;
+                    tokio::time::sleep(Duration::from_millis(if self.fast_mode { 250 } else { 500 })).await;
                 }
                 "clicked_start" => {
                     self.click_pr_rect_or_fallback(&res).await?;
+                    waiting_modal_count = 0;
                     crate::tui::worker_log(wid, "Klik Start task...");
                     let wait = if self.fast_mode { 350 } else { rand::rng().random_range(1000..=2000_u64) };
                     tokio::time::sleep(Duration::from_millis(wait)).await;
                 }
                 "clicked_row" => {
                     self.click_pr_rect_or_fallback(&res).await?;
+                    resuming_unfinished = false;
+                    self.pending_unfinished_task = false;
+                    waiting_modal_count = 0;
                     crate::tui::worker_log(wid, "Klik baris task...");
                     let wait = if self.fast_mode { 250 } else { rand::rng().random_range(800..=1500_u64) };
                     tokio::time::sleep(Duration::from_millis(wait)).await;
@@ -1208,6 +1361,8 @@ impl SocialAutomation {
                     if res.get("rect").is_some() {
                         let _ = self.click_pr_rect_or_fallback(&res).await;
                     }
+                    resuming_unfinished = false;
+                    waiting_modal_count = 0;
                     let task_type = res.get("taskType").and_then(Value::as_str).unwrap_or("Like/Comment");
                     crate::tui::worker_log(wid, format!("Lewati task non-follow ({task_type})"));
                     let _ = self.pr_browser.navigate("https://www.pr.social/tasks").await;
@@ -1216,6 +1371,9 @@ impl SocialAutomation {
                     continue;
                 }
                 "no_follow_tasks_available" => {
+                    resuming_unfinished = false;
+                    self.pending_unfinished_task = false;
+                    waiting_modal_count = 0;
                     crate::tui::worker_log(wid, "Hanya ada Like/Comment, tunggu sebelum reload feed...");
                     tokio::time::sleep(Duration::from_millis(if self.fast_mode { 2500 } else { 3000 })).await;
                     let _ = self.pr_browser.navigate("https://www.pr.social/tasks").await;
@@ -1272,27 +1430,6 @@ impl SocialAutomation {
     async fn is_ig_target_unavailable(&self) -> Result<bool> {
         let res = self.ig_browser.evaluate(IG_TARGET_UNAVAILABLE_JS).await?;
         Ok(res.as_bool().unwrap_or(false))
-    }
-
-    async fn finish_unavailable_target_task(&mut self, target_url: &str) -> Result<String> {
-        let wid = self.worker_id;
-        crate::tui::worker_log(
-            wid,
-            "Akun IG target tidak tersedia ('Sorry, this page isn't available') — kembali ke PR.Social & klik Check my follow...",
-        );
-        self.focus_tab(ActiveTab::PrSocial).await?;
-        let return_wait = if self.fast_mode { 400 } else { rand::rng().random_range(700..=1500_u64) };
-        tokio::time::sleep(Duration::from_millis(return_wait)).await;
-
-        self.click_check_my_follow().await?;
-        if !self.try_click_next_task(12).await? {
-            crate::tui::worker_log(
-                wid,
-                "Next task tidak muncul setelah Check my follow, kembali ke feed PR.Social...",
-            );
-            let _ = self.close_pr_task_modal_or_reload().await;
-        }
-        Ok(target_url.to_string())
     }
 
     async fn handle_post_follow_state(&self) -> Result<Option<FollowOutcome>> {
@@ -1446,183 +1583,143 @@ impl SocialAutomation {
             }
         }
 
-        crate::tui::worker_log(wid, format!("Tombol Follow tidak ditemukan ({max_attempts}x)"));
-        anyhow::bail!("FOLLOW_BUTTON_NOT_FOUND: Tombol Follow tidak ditemukan di halaman Instagram target setelah {max_attempts} percobaan.");
+        crate::tui::worker_log(wid, format!("Tombol Follow tidak ditemukan ({max_attempts}x) — tetap lanjut Check my follow"));
+        Ok(FollowOutcome::FollowButtonNotFound)
     }
 
-    pub async fn dismiss_too_fast_if_present(&self) -> bool {
+    async fn complete_pr_task_via_check(&mut self, reason: &str) -> Result<PrCheckResolution> {
         let wid = self.worker_id;
+        let _ = self.focus_tab(ActiveTab::PrSocial).await;
 
-        // 1. Cek apakah ada peringatan "A little too fast" di DOM tanpa langsung klik
-        let check_script = r#"
-        (() => {
-            const allEls = Array.from(document.querySelectorAll('h3, h2, h1, b, strong, p, div, span, .note, .warn, .alert'));
-            const match = allEls.find(el => {
-                const t = (el.innerText || el.textContent || '').toLowerCase();
-                return t.includes('a little too fast');
-            });
-            return { detected: !!match };
-        })()
-        "#;
+        const MAX_CHECK_CLICKS: u8 = 3;
+        let mut check_clicks: u8 = 0;
+        let mut clicked_open_task = false;
+        let mut wait_polls: u8 = 0;
 
-        if let Ok(res) = self.pr_browser.evaluate(check_script).await {
-            if res.get("detected").and_then(Value::as_bool) == Some(true) {
-                let pre_delay = rand::rng().random_range(1000..=1500_u64);
-                crate::tui::worker_log(wid, format!("'A little too fast', jeda {:.1}s sebelum Check again", pre_delay as f64 / 1000.0));
-                tokio::time::sleep(Duration::from_millis(pre_delay)).await;
-
-                // 2. Klik tombol "Check again" (<button class="btn-p" data-go="apicheck">) setelah jeda 1.0-1.5 detik
-                let click_script = r#"
-                (() => {
-                    document.querySelectorAll('[data-pr-click-target]').forEach(e => e.removeAttribute('data-pr-click-target'));
-                    // Prioritas 1: Cari tombol spesifik PR.Social <button class="btn-p" data-go="apicheck">Check again</button>
-                    let targetBtn = document.querySelector('button[data-go="apicheck"], [data-go="apicheck"]');
-                    if (!targetBtn) {
-                        const btns = Array.from(document.querySelectorAll('button, .btn-p, [role="button"]'));
-                        targetBtn = btns.find(b => {
-                            const t = (b.innerText || b.textContent || '').toLowerCase();
-                            return t.includes('check again') || t.includes('check');
-                        });
+        for _outer in 1..=20 {
+            let res = self.pr_browser.evaluate(PR_CHECK_STATE_JS).await?;
+            match parse_pr_check_dom_state(&res) {
+                PrCheckDomState::NotLoggedIn(url) => {
+                    anyhow::bail!("NOT_LOGGED_IN: PR.Social belum login / mengarah ke '{url}'.");
+                }
+                PrCheckDomState::CloudflareChallenge(title) => {
+                    anyhow::bail!("CLOUDFLARE_CHALLENGE: Terdeteksi proteksi Cloudflare / Bot Challenge di PR.Social ('{title}').");
+                }
+                PrCheckDomState::SafetyBreak => {
+                    anyhow::bail!("SAFETY_BREAK_DETECTED: A break to keep your accounts safe");
+                }
+                PrCheckDomState::FollowsBeingChecked => {
+                    anyhow::bail!("FOLLOWS_BEING_CHECKED: Your follows are being checked");
+                }
+                PrCheckDomState::AccountNotFound => {
+                    anyhow::bail!("ACCOUNT_NOT_FOUND: We cannot find your Instagram account");
+                }
+                PrCheckDomState::NextReady => {
+                    self.click_pr_rect_or_fallback(&res).await?;
+                    crate::tui::worker_log(wid, "'Next task' diklik");
+                    tokio::time::sleep(Duration::from_millis(if self.fast_mode { 250 } else { 600 })).await;
+                    return Ok(PrCheckResolution::Completed);
+                }
+                PrCheckDomState::ModalClosed => {
+                    crate::tui::worker_log(wid, format!("Modal task tertutup bersih di feed ({reason})"));
+                    return Ok(PrCheckResolution::Completed);
+                }
+                PrCheckDomState::OpenThatTask => {
+                    if clicked_open_task {
+                        return Ok(PrCheckResolution::StuckAfterChecks);
+                    }
+                    clicked_open_task = true;
+                    self.click_pr_rect_or_fallback(&res).await?;
+                    crate::tui::worker_log(wid, "Membuka task tertunda (Open that task)...");
+                    tokio::time::sleep(Duration::from_millis(if self.fast_mode { 700 } else { 1300 })).await;
+                }
+                PrCheckDomState::CheckReady { too_fast, text } => {
+                    if check_clicks >= MAX_CHECK_CLICKS {
+                        crate::tui::worker_log(
+                            wid,
+                            format!("Sudah klik '{text}' {check_clicks}x ({reason}) tapi Next task belum muncul"),
+                        );
+                        return Ok(PrCheckResolution::StuckAfterChecks);
                     }
 
-                    // Prioritas 2: Tombol / link di sekitar peringatan "a little too fast"
-                    if (!targetBtn) {
-                        const allEls = Array.from(document.querySelectorAll('b, strong, div, span, p'));
-                        const match = allEls.find(el => (el.innerText || el.textContent || '').toLowerCase().includes('a little too fast'));
-                        if (match) {
-                            targetBtn = match.closest('button, a, [role="button"], .btn') || match;
+                    if too_fast {
+                        let pre_delay = rand::rng().random_range(1200..=1800_u64);
+                        crate::tui::worker_log(wid, format!("'A little too fast', jeda {:.1}s sebelum '{text}'...", pre_delay as f64 / 1000.0));
+                        tokio::time::sleep(Duration::from_millis(pre_delay)).await;
+                        // Re-evaluate rect after delay in case DOM shifted.
+                        let fresh = self.pr_browser.evaluate(PR_CHECK_STATE_JS).await?;
+                        match parse_pr_check_dom_state(&fresh) {
+                            PrCheckDomState::NextReady => {
+                                self.click_pr_rect_or_fallback(&fresh).await?;
+                                crate::tui::worker_log(wid, "'Next task' diklik");
+                                tokio::time::sleep(Duration::from_millis(if self.fast_mode { 250 } else { 600 })).await;
+                                return Ok(PrCheckResolution::Completed);
+                            }
+                            PrCheckDomState::ModalClosed => return Ok(PrCheckResolution::Completed),
+                            PrCheckDomState::FollowsBeingChecked => anyhow::bail!("FOLLOWS_BEING_CHECKED: Your follows are being checked"),
+                            PrCheckDomState::SafetyBreak => anyhow::bail!("SAFETY_BREAK_DETECTED: A break to keep your accounts safe"),
+                            PrCheckDomState::AccountNotFound => anyhow::bail!("ACCOUNT_NOT_FOUND: We cannot find your Instagram account"),
+                            PrCheckDomState::CheckReady { text: fresh_text, .. } => {
+                                self.click_pr_rect_or_fallback(&fresh).await?;
+                                check_clicks += 1;
+                                crate::tui::worker_log(wid, format!("Tombol '{fresh_text}' diklik (#{check_clicks}/{MAX_CHECK_CLICKS})"));
+                            }
+                            _ => continue,
+                        }
+                    } else {
+                        self.click_pr_rect_or_fallback(&res).await?;
+                        check_clicks += 1;
+                        crate::tui::worker_log(wid, format!("Tombol '{text}' diklik (#{check_clicks}/{MAX_CHECK_CLICKS})"));
+                    }
+
+                    // Tunggu respons API PR.Social tanpa spam klik tombol Check lagi.
+                    let poll_limit: u8 = if self.fast_mode { 12 } else { 15 };
+                    let poll_ms: u64 = if self.fast_mode { 350 } else { 450 };
+                    for poll in 1..=poll_limit {
+                        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+                        let post = self.pr_browser.evaluate(PR_CHECK_STATE_JS).await?;
+                        match parse_pr_check_dom_state(&post) {
+                            PrCheckDomState::NotLoggedIn(url) => anyhow::bail!("NOT_LOGGED_IN: PR.Social belum login / mengarah ke '{url}'."),
+                            PrCheckDomState::CloudflareChallenge(title) => anyhow::bail!("CLOUDFLARE_CHALLENGE: '{title}'"),
+                            PrCheckDomState::SafetyBreak => anyhow::bail!("SAFETY_BREAK_DETECTED: A break to keep your accounts safe"),
+                            PrCheckDomState::FollowsBeingChecked => anyhow::bail!("FOLLOWS_BEING_CHECKED: Your follows are being checked"),
+                            PrCheckDomState::AccountNotFound => anyhow::bail!("ACCOUNT_NOT_FOUND: We cannot find your Instagram account"),
+                            PrCheckDomState::NextReady => {
+                                self.click_pr_rect_or_fallback(&post).await?;
+                                crate::tui::worker_log(wid, "'Next task' diklik");
+                                tokio::time::sleep(Duration::from_millis(if self.fast_mode { 250 } else { 600 })).await;
+                                return Ok(PrCheckResolution::Completed);
+                            }
+                            PrCheckDomState::ModalClosed => {
+                                crate::tui::worker_log(wid, "Task selesai (modal tertutup)");
+                                return Ok(PrCheckResolution::Completed);
+                            }
+                            PrCheckDomState::CheckReady { too_fast: true, .. } => {
+                                // Server minta ulang setelah rate-limit singkat -> keluar dari poll untuk jeda & klik Check again
+                                break;
+                            }
+                            PrCheckDomState::CheckReady { too_fast: false, .. } => {
+                                // Jika tombol Check tetap aktif setelah >~2s, biarkan outer loop putuskan retry/stop
+                                if poll >= 6 {
+                                    break;
+                                }
+                            }
+                            PrCheckDomState::CheckPending | PrCheckDomState::WaitingNext | PrCheckDomState::ModalLoading => {}
+                            PrCheckDomState::OpenThatTask => break,
                         }
                     }
-
-                    if (targetBtn && targetBtn.offsetParent !== null && !targetBtn.disabled) {
-                        targetBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
-                        targetBtn.setAttribute('data-pr-click-target', '1');
-                        const r = targetBtn.getBoundingClientRect();
-                        return {
-                            clicked: true,
-                            text: (targetBtn.innerText || targetBtn.textContent || '').trim(),
-                            rect: { x: r.x, y: r.y, width: r.width, height: r.height }
-                        };
+                }
+                PrCheckDomState::CheckPending | PrCheckDomState::WaitingNext | PrCheckDomState::ModalLoading => {
+                    wait_polls += 1;
+                    if wait_polls >= 12 {
+                        return Ok(PrCheckResolution::StuckAfterChecks);
                     }
-                    return { clicked: false };
-                })()
-                "#;
-
-                if let Ok(click_res) = self.pr_browser.evaluate(click_script).await {
-                    if click_res.get("clicked").and_then(Value::as_bool) == Some(true) {
-                        let _ = self.click_pr_rect_or_fallback(&click_res).await;
-                        let text = click_res.get("text").and_then(Value::as_str).unwrap_or("Check again");
-                        crate::tui::worker_log(wid, format!("Klik '{text}'"));
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                        return true;
-                    }
+                    tokio::time::sleep(Duration::from_millis(if self.fast_mode { 350 } else { 550 })).await;
                 }
             }
         }
-        false
-    }
 
-    async fn click_check_my_follow(&self) -> Result<()> {
-        let wid = self.worker_id;
-        let script = r#"
-        (() => {
-            document.querySelectorAll('[data-pr-click-target]').forEach(e => e.removeAttribute('data-pr-click-target'));
-            // Jika tombol Next task sudah muncul, berarti follow sudah terverifikasi!
-            let nextBtn = document.querySelector('button[data-go="next"], [data-go="next"]');
-            if (nextBtn && nextBtn.offsetParent !== null && !nextBtn.disabled) {
-                return { clicked: true, text: "Next task (verified)" };
-            }
-
-            let checkBtn = document.querySelector('button[data-go="apicheck"], [data-go="apicheck"]');
-            if (!checkBtn) {
-                const btns = Array.from(document.querySelectorAll('button, .btn-p'));
-                checkBtn = btns.find(b => (b.innerText || '').toLowerCase().includes('check'));
-            }
-            if (checkBtn) {
-                checkBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
-                if (!checkBtn.disabled) {
-                    checkBtn.setAttribute('data-pr-click-target', '1');
-                    const r = checkBtn.getBoundingClientRect();
-                    return {
-                        clicked: true,
-                        text: checkBtn.innerText.trim(),
-                        rect: { x: r.x, y: r.y, width: r.width, height: r.height }
-                    };
-                }
-                return { clicked: false, disabled: true };
-            }
-            return { clicked: false, not_found: true };
-        })()
-        "#;
-
-        crate::tui::worker_log(wid, "Klik 'Check my follow'...");
-        let max_attempts = if self.fast_mode { 8 } else { 12 };
-        for attempt in 1..=max_attempts {
-            if self.check_account_not_found().await.unwrap_or(false) {
-                anyhow::bail!("ACCOUNT_NOT_FOUND: We cannot find your Instagram account");
-            }
-            if self.dismiss_too_fast_if_present().await {
-                let verify_wait = if self.fast_mode { 800 } else { rand::rng().random_range(2500..=4000_u64) };
-                tokio::time::sleep(Duration::from_millis(verify_wait)).await;
-                return Ok(());
-            }
-
-            let res = self.pr_browser.evaluate(script).await?;
-            if res.get("clicked").and_then(Value::as_bool) == Some(true) {
-                if res.get("rect").is_some() {
-                    self.click_pr_rect_or_fallback(&res).await?;
-                }
-                let btn_text = res.get("text").and_then(Value::as_str).unwrap_or("Check");
-                crate::tui::worker_log(wid, format!("Tombol '{btn_text}' diklik"));
-                let verify_wait = if self.fast_mode { 800 } else { rand::rng().random_range(2500..=4000_u64) };
-                tokio::time::sleep(Duration::from_millis(verify_wait)).await;
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(if self.fast_mode { 200 } else { 500 * attempt })).await;
-        }
-
-        anyhow::bail!("[Worker #{wid}] Gagal klik 'Check my follow'")
-    }
-
-    async fn try_click_next_task(&self, max_attempts: usize) -> Result<bool> {
-        let wid = self.worker_id;
-        let script = r#"
-        (() => {
-            document.querySelectorAll('[data-pr-click-target]').forEach(e => e.removeAttribute('data-pr-click-target'));
-            let nextBtn = document.querySelector('button[data-go="next"], [data-go="next"]');
-            if (!nextBtn) {
-                const btns = Array.from(document.querySelectorAll('button, .btn-p'));
-                nextBtn = btns.find(b => (b.innerText || '').toLowerCase().includes('next'));
-            }
-            if (nextBtn && nextBtn.offsetParent !== null && !nextBtn.disabled) {
-                nextBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
-                nextBtn.setAttribute('data-pr-click-target', '1');
-                const r = nextBtn.getBoundingClientRect();
-                return {
-                    clicked: true,
-                    text: nextBtn.innerText.trim(),
-                    rect: { x: r.x, y: r.y, width: r.width, height: r.height }
-                };
-            }
-            return { clicked: false };
-        })()
-        "#;
-
-        crate::tui::worker_log(wid, "Menunggu 'Next task'...");
-        for _attempt in 1..=max_attempts {
-            if self.check_account_not_found().await.unwrap_or(false) {
-                anyhow::bail!("ACCOUNT_NOT_FOUND: We cannot find your Instagram account");
-            }
-            self.dismiss_too_fast_if_present().await;
-            let res = self.pr_browser.evaluate(script).await?;
-            if res.get("clicked").and_then(Value::as_bool) == Some(true) {
-                self.click_pr_rect_or_fallback(&res).await?;
-                crate::tui::worker_log(wid, "'Next task' diklik");
-                return Ok(true);
-            }
-            tokio::time::sleep(Duration::from_millis(if self.fast_mode { 150 } else { 600 })).await;
-        }
-        Ok(false)
+        Ok(PrCheckResolution::StuckAfterChecks)
     }
 
     async fn close_pr_task_modal_or_reload(&self) -> Result<()> {
@@ -1647,14 +1744,6 @@ impl SocialAutomation {
         let _ = self.pr_browser.navigate("https://www.pr.social/tasks").await;
         self.ensure_background_zorder();
         Ok(())
-    }
-
-    async fn click_next_task(&self) -> Result<()> {
-        let wid = self.worker_id;
-        if self.try_click_next_task(45).await? {
-            return Ok(());
-        }
-        anyhow::bail!("[Worker #{wid}] Timed out menunggu 'Next task'")
     }
 
     pub async fn check_safety_break_details(&self) -> Result<SafetyBreakDetails> {
@@ -1735,8 +1824,10 @@ impl SocialAutomation {
         (() => {
             const isVisible = (el) => {
                 if (!el) return false;
+                const style = window.getComputedStyle(el);
+                if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
                 const rect = el.getBoundingClientRect();
-                return el.offsetParent !== null || (rect.width > 0 && rect.height > 0);
+                return (el.offsetParent !== null || style.position === 'fixed') && rect.width > 0 && rect.height > 0;
             };
 
             const targets = Array.from(document.querySelectorAll(
@@ -2428,6 +2519,171 @@ pub fn should_take_ten_task_cooldown(fast_mode: bool, completed: usize, max_task
     fast_mode && completed > 0 && completed % 10 == 0 && max_tasks.map_or(true, |m| completed < m)
 }
 
+const PR_CHECK_STATE_JS: &str = r#"
+(() => {
+    document.querySelectorAll('[data-pr-click-target]').forEach(e => e.removeAttribute('data-pr-click-target'));
+    const isVisible = (el) => {
+        if (!el) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+        const rect = el.getBoundingClientRect();
+        return (el.offsetParent !== null || style.position === 'fixed') && rect.width > 0 && rect.height > 0;
+    };
+    const prepClick = (el) => {
+        el.scrollIntoView({ behavior: 'instant', block: 'center' });
+        el.setAttribute('data-pr-click-target', '1');
+        const r = el.getBoundingClientRect();
+        return { x: r.x, y: r.y, width: r.width, height: r.height };
+    };
+
+    const rawText = (document.body ? (document.body.innerText || document.body.textContent || '') : '').toLowerCase();
+    const cleanText = rawText.replace(/\s+/g, ' ');
+    const curUrl = window.location.href || '';
+    const curTitle = document.title || '';
+    const lowerUrl = curUrl.toLowerCase();
+
+    if (lowerUrl.includes('/login') || lowerUrl.includes('/auth') || lowerUrl.includes('/signin') ||
+        (cleanText.includes('sign in') && cleanText.includes('password') && !cleanText.includes('task'))) {
+        return { status: "not_logged_in", url: curUrl, title: curTitle };
+    }
+
+    if (curTitle.toLowerCase().includes('just a moment') ||
+        curTitle.toLowerCase().includes('attention required') ||
+        cleanText.includes('verify you are human') ||
+        cleanText.includes('security check')) {
+        return { status: "cloudflare_challenge", url: curUrl, title: curTitle };
+    }
+
+    if (cleanText.includes('a break to keep your account') || cleanText.includes('a break to keep your accounts safe')) {
+        return { status: "account_safety_break" };
+    }
+
+    if (cleanText.includes('your follows are being checked') || cleanText.includes('we are checking the follows you have sent')) {
+        return { status: "follows_being_checked" };
+    }
+
+    const missingAccountEl = Array.from(document.querySelectorAll('b, strong, .alert, .note, .warn, .popup, .modal, [class*="error"], [class*="alert"], p, div, span, h2, h3')).find(el => {
+        if (!isVisible(el)) return false;
+        const t = (el.innerText || '').toLowerCase().replace(/\s+/g, ' ');
+        return t.includes('cannot find your instagram') ||
+               t.includes('cannot find your account') ||
+               t.includes("can't find your instagram") ||
+               t.includes("can't find your account") ||
+               t.includes("couldn't find your instagram") ||
+               t.includes("couldn't find your account") ||
+               t.includes('could not find your instagram') ||
+               t.includes('could not find your account');
+    });
+    if (missingAccountEl) {
+        return { status: "account_not_found" };
+    }
+
+    const findNextBtn = () => {
+        const direct = Array.from(document.querySelectorAll('button[data-go="next"], [data-go="next"]')).find(isVisible);
+        if (direct) return direct;
+        return Array.from(document.querySelectorAll('button, .btn-p, [role="button"]')).find(b => {
+            if (!isVisible(b)) return false;
+            const t = (b.innerText || b.textContent || '').trim().toLowerCase();
+            return t === 'next' || t === 'next task';
+        });
+    };
+
+    const nextBtn = findNextBtn();
+    if (nextBtn && !nextBtn.disabled) {
+        return {
+            status: "next_ready",
+            text: (nextBtn.innerText || nextBtn.textContent || 'Next').trim(),
+            rect: prepClick(nextBtn)
+        };
+    }
+
+    const hasTakenWarning = cleanText.includes('all places are taken') || cleanText.includes('someone took the last place');
+    if (hasTakenWarning) {
+        return { status: "waiting_next" };
+    }
+
+    const hasTaskInProgress = cleanText.includes('you have another task in progress')
+        || cleanText.includes('finish “follow on instagram”')
+        || cleanText.includes('finish "follow on instagram"')
+        || cleanText.includes('then you can start this one');
+    if (hasTaskInProgress) {
+        const openTaskBtn = Array.from(document.querySelectorAll('button, a, .btn, .btn-p, [role="button"], span.btn')).find(b => {
+            if (!isVisible(b) || b.disabled) return false;
+            const t = (b.innerText || b.textContent || '').toLowerCase();
+            return t.includes('open that task') || t.includes('open task') || t.includes('open this task');
+        });
+        if (openTaskBtn) {
+            return { status: "open_that_task", rect: prepClick(openTaskBtn) };
+        }
+    }
+
+    const tooFastVisible = Array.from(document.querySelectorAll('h3, h2, h1, b, strong, p, div, span, .note, .warn, .alert')).some(el => {
+        if (!isVisible(el)) return false;
+        const t = (el.innerText || el.textContent || '').toLowerCase();
+        return t.includes('a little too fast');
+    });
+
+    let checkBtn = Array.from(document.querySelectorAll('button[data-go="apicheck"], [data-go="apicheck"]')).find(isVisible);
+    if (!checkBtn) {
+        checkBtn = Array.from(document.querySelectorAll('button, .btn-p, [role="button"]')).find(b => {
+            if (!isVisible(b)) return false;
+            const t = (b.innerText || b.textContent || '').trim().toLowerCase();
+            return t.includes('check my follow') || t.includes('check again') || t === 'check';
+        });
+    }
+
+    if (checkBtn) {
+        if (checkBtn.disabled) {
+            return { status: "check_pending" };
+        }
+        return {
+            status: "check_ready",
+            tooFast: tooFastVisible,
+            text: (checkBtn.innerText || checkBtn.textContent || 'Check my follow').trim(),
+            rect: prepClick(checkBtn)
+        };
+    }
+
+    const modalOpen = Array.from(document.querySelectorAll(
+        '.tk-h, .tk-modal, .tk-box, button.xbtn[data-go="feed"], [data-go="start"], [data-go="apicheck"], [data-go="next"]'
+    )).some(isVisible);
+
+    if (!modalOpen) {
+        return { status: "modal_closed" };
+    }
+
+    return { status: "modal_loading" };
+})()
+"#;
+
+fn parse_pr_check_dom_state(val: &Value) -> PrCheckDomState {
+    match val.get("status").and_then(Value::as_str).unwrap_or("modal_loading") {
+        "not_logged_in" => PrCheckDomState::NotLoggedIn(
+            val.get("url").and_then(Value::as_str).unwrap_or_default().to_string(),
+        ),
+        "cloudflare_challenge" => PrCheckDomState::CloudflareChallenge(
+            val.get("title").and_then(Value::as_str).unwrap_or_default().to_string(),
+        ),
+        "account_safety_break" => PrCheckDomState::SafetyBreak,
+        "follows_being_checked" => PrCheckDomState::FollowsBeingChecked,
+        "account_not_found" => PrCheckDomState::AccountNotFound,
+        "next_ready" => PrCheckDomState::NextReady,
+        "open_that_task" => PrCheckDomState::OpenThatTask,
+        "check_ready" => PrCheckDomState::CheckReady {
+            too_fast: val.get("tooFast").and_then(Value::as_bool).unwrap_or(false),
+            text: val
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("Check my follow")
+                .to_string(),
+        },
+        "check_pending" => PrCheckDomState::CheckPending,
+        "modal_closed" => PrCheckDomState::ModalClosed,
+        "waiting_next" => PrCheckDomState::WaitingNext,
+        _ => PrCheckDomState::ModalLoading,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2527,5 +2783,44 @@ mod tests {
         assert!(should_take_ten_task_cooldown(true, 20, Some(50)));
         assert!(should_take_ten_task_cooldown(true, 20, None));
         assert!(!should_take_ten_task_cooldown(false, 10, Some(20)));
+    }
+
+    #[test]
+    fn parse_pr_check_dom_state_maps_all_check_and_completion_states() {
+        assert_eq!(
+            parse_pr_check_dom_state(&json!({ "status": "next_ready" })),
+            PrCheckDomState::NextReady
+        );
+        assert_eq!(
+            parse_pr_check_dom_state(&json!({ "status": "check_ready", "tooFast": true, "text": "Check again" })),
+            PrCheckDomState::CheckReady {
+                too_fast: true,
+                text: "Check again".into(),
+            }
+        );
+        assert_eq!(
+            parse_pr_check_dom_state(&json!({ "status": "check_pending" })),
+            PrCheckDomState::CheckPending
+        );
+        assert_eq!(
+            parse_pr_check_dom_state(&json!({ "status": "modal_closed" })),
+            PrCheckDomState::ModalClosed
+        );
+        assert_eq!(
+            parse_pr_check_dom_state(&json!({ "status": "open_that_task" })),
+            PrCheckDomState::OpenThatTask
+        );
+        assert_eq!(
+            parse_pr_check_dom_state(&json!({ "status": "follows_being_checked" })),
+            PrCheckDomState::FollowsBeingChecked
+        );
+    }
+
+    #[test]
+    fn check_state_js_checks_visibility_and_exact_check_selectors() {
+        assert!(PR_CHECK_STATE_JS.contains("isVisible"));
+        assert!(PR_CHECK_STATE_JS.contains("data-go=\"apicheck\""));
+        assert!(PR_CHECK_STATE_JS.contains("checkBtn.disabled"));
+        assert!(PR_CHECK_STATE_JS.contains("modal_closed"));
     }
 }
