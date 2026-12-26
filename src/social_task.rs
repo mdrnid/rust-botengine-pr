@@ -98,6 +98,333 @@ pub struct SocialAutomation {
     pending_unfinished_task: bool,
 }
 
+const PR_START_TASK_JS: &str = r#"
+        (() => {
+            document.querySelectorAll('[data-pr-click-target]').forEach(e => e.removeAttribute('data-pr-click-target'));
+            const prepClick = (el) => {
+                el.scrollIntoView({ behavior: 'instant', block: 'center' });
+                el.setAttribute('data-pr-click-target', '1');
+                const r = el.getBoundingClientRect();
+                return { x: r.x, y: r.y, width: r.width, height: r.height };
+            };
+
+            const rawText = (document.body ? (document.body.innerText || document.body.textContent || '') : '').toLowerCase();
+            const cleanText = rawText.replace(/\s+/g, ' ');
+
+            const curUrl = window.location.href;
+            const curTitle = document.title || '';
+
+            // Check if user is redirected to Login / Auth page
+            const lowerUrl = curUrl.toLowerCase();
+            if (lowerUrl.includes('/login') || lowerUrl.includes('/auth') || lowerUrl.includes('/signin') ||
+                (cleanText.includes('sign in') && cleanText.includes('password') && !cleanText.includes('task'))) {
+                return { status: "not_logged_in", url: curUrl, title: curTitle };
+            }
+
+            // Check if Cloudflare / Bot challenge
+            if (curTitle.toLowerCase().includes('just a moment') ||
+                curTitle.toLowerCase().includes('attention required') ||
+                cleanText.includes('verify you are human') ||
+                cleanText.includes('security check')) {
+                return { status: "cloudflare_challenge", url: curUrl, title: curTitle };
+            }
+
+            // Check for "A break to keep your accounts safe"
+            if (cleanText.includes('a break to keep your account') || cleanText.includes('a break to keep your accounts safe')) {
+                return { status: "account_safety_break" };
+            }
+
+            // Check for "Your follows are being checked"
+            if (cleanText.includes('your follows are being checked') || cleanText.includes('we are checking the follows you have sent')) {
+                return { status: "follows_being_checked" };
+            }
+
+            const isVisible = (el) => {
+                if (!el) return false;
+                const style = window.getComputedStyle(el);
+                if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                const rect = el.getBoundingClientRect();
+                return (el.offsetParent !== null || style.position === 'fixed') && rect.width > 0 && rect.height > 0;
+            };
+
+            // Check for "We cannot/couldn't find your Instagram account" (hanya pada elemen yang terlihat di layar)
+            const missingAccountEl = Array.from(document.querySelectorAll('b, strong, .alert, .note, .warn, .popup, .modal, [class*="error"], [class*="alert"], p, div, span, h2, h3')).find(el => {
+                if (!isVisible(el)) return false;
+                const t = (el.innerText || '').toLowerCase().replace(/\s+/g, ' ');
+                return t.includes('cannot find your instagram') ||
+                       t.includes('cannot find your account') ||
+                       t.includes("can't find your instagram") ||
+                       t.includes("can't find your account") ||
+                       t.includes("couldn't find your instagram") ||
+                       t.includes("couldn't find your account") ||
+                       t.includes('could not find your instagram') ||
+                       t.includes('could not find your account');
+            });
+            if (missingAccountEl) {
+                return { status: "account_not_found" };
+            }
+
+            // Check for "No tasks on Instagram right now" (hanya jika elemen benar-benar terlihat & tidak ada row aktif)
+            const emptyEl = Array.from(document.querySelectorAll('h1, h2, h3, h4, div, p, span, .alert, .note')).find(el => {
+                const t = (el.innerText || el.textContent || '').trim().toLowerCase();
+                return (t.includes('no tasks on instagram right now') || t.includes('no tasks right now') || t === 'no tasks available')
+                    && el.offsetParent !== null;
+            });
+            const visibleRowCandidates = Array.from(document.querySelectorAll('.trow, button.trow, a.trow, div.trow, [data-coach="row"], [data-row], [class*="trow"]')).filter(r => r.offsetParent !== null);
+            if (emptyEl && visibleRowCandidates.length === 0) {
+                return { status: "no_tasks_right_now" };
+            }
+
+            // Check for "You have another task in progress"
+            const hasTaskInProgress = cleanText.includes('you have another task in progress')
+                || cleanText.includes('finish “follow on instagram”')
+                || cleanText.includes('finish "follow on instagram"')
+                || cleanText.includes('then you can start this one');
+
+            if (hasTaskInProgress) {
+                const btns = Array.from(document.querySelectorAll('button, a, .btn, .btn-p, [role="button"], span.btn'));
+                const openTaskBtn = btns.find(b => {
+                    if (!isVisible(b) || b.disabled) return false;
+                    const t = (b.innerText || b.textContent || '').toLowerCase();
+                    return t.includes('open that task') || t.includes('open task') || t.includes('open this task');
+                });
+
+                if (openTaskBtn) {
+                    return { status: "clicked_open_that_task", rect: prepClick(openTaskBtn) };
+                }
+            }
+
+            // Check for "A little too fast"
+            const hasTooFast = Array.from(document.querySelectorAll('h3, h2, h1, b, strong, p, div, span, .note, .warn, .alert')).some(el => {
+                if (!isVisible(el)) return false;
+                const t = (el.innerText || el.textContent || '').toLowerCase();
+                return t.includes('a little too fast');
+            });
+            if (hasTooFast) {
+                return { status: "detected_too_fast" };
+            }
+
+            // Check "All places are taken" warning
+            const noteWarn = document.querySelector('.note.warn, .note, div.warn');
+            const hasTakenWarning = (noteWarn && isVisible(noteWarn) && (noteWarn.innerText || '').toLowerCase().includes('all places are taken'))
+                || cleanText.includes('all places are taken')
+                || cleanText.includes('someone took the last place');
+
+            if (hasTakenWarning) {
+                let nextBtn = Array.from(document.querySelectorAll('button[data-go="next"], [data-go="next"]')).find(isVisible);
+                if (!nextBtn) {
+                    const btns = Array.from(document.querySelectorAll('button, .btn-p, [role="button"]'));
+                    nextBtn = btns.find(b => isVisible(b) && (b.innerText || '').toLowerCase().includes('next'));
+                }
+                if (nextBtn && !nextBtn.disabled) {
+                    return { status: "places_taken_clicked_next", rect: prepClick(nextBtn) };
+                }
+                return { status: "places_taken_waiting_next" };
+            }
+
+            // Check for unwanted task types (Like on Instagram, Comment on Instagram, etc.)
+            const tkHeader = document.querySelector('.tk-h, [class*="tk-h"]');
+            const modalH2 = document.querySelector('.tk-h h2, h2, h1');
+            const h2Text = modalH2 ? (modalH2.innerText || modalH2.textContent || '').trim().toLowerCase() : '';
+            const headerText = tkHeader ? (tkHeader.innerText || tkHeader.textContent || '').trim().toLowerCase() : '';
+
+            const isUnwantedType = (txt) => {
+                if (!txt) return false;
+                // Pastikan mencocokkan kata aksi task secara utuh (word boundary), bukan substring username seperti @sukardi atau @likeme
+                return /\b(like|likes|suka|sukai|menyukai|comment|comments|komentar|komentari|лайк|коммент)\b/i.test(txt);
+            };
+
+            // If active task modal is for Like or Comment: close it immediately and go back to feed!
+            const modalTitle = h2Text || headerText;
+            if (modalTitle && isUnwantedType(modalTitle)) {
+                const closeBtn = document.querySelector('button.xbtn[data-go="feed"], button[data-go="feed"], button.xbtn, [data-go="feed"], button[aria-label="Close"]');
+                if (closeBtn) {
+                    return { status: "skipped_unwanted_task", taskType: modalTitle, rect: prepClick(closeBtn) };
+                }
+            }
+
+            // 1. Cek tombol Next task (jika task lama sudah terverifikasi dan menunggu Next)
+            let nextBtn = Array.from(document.querySelectorAll('button[data-go="next"], [data-go="next"]')).find(isVisible);
+            if (!nextBtn) {
+                const btns = Array.from(document.querySelectorAll('button, .btn-p, [role="button"]'));
+                nextBtn = btns.find(b => {
+                    if (!isVisible(b)) return false;
+                    const t = (b.innerText || '').toLowerCase().trim();
+                    return t === 'next' || t === 'next task';
+                });
+            }
+            if (nextBtn && !nextBtn.disabled) {
+                return { status: "clicked_next_task", rect: prepClick(nextBtn) };
+            }
+
+            // 2. Klik tombol Start terlebih dahulu jika modal task baru dibuka
+            const startBtn = Array.from(document.querySelectorAll('button[data-go="start"], [data-go="start"]')).find(isVisible);
+            if (startBtn && !startBtn.disabled) {
+                if (isUnwantedType(h2Text) || isUnwantedType(headerText)) {
+                    const closeBtn = document.querySelector('button.xbtn[data-go="feed"], button[data-go="feed"], button.xbtn, [data-go="feed"], button[aria-label="Close"]');
+                    if (closeBtn) {
+                        return { status: "skipped_unwanted_task", taskType: h2Text || headerText, rect: prepClick(closeBtn) };
+                    }
+                    return { status: "skipped_unwanted_task", taskType: h2Text || headerText };
+                }
+                return { status: "clicked_start", text: (startBtn.innerText || startBtn.textContent || 'Start').trim(), rect: prepClick(startBtn) };
+            }
+
+            // 3. PRIORITAS UTAMA setelah Start: tombol langsung Open Instagram (<a class="qb" data-go="do-open" aria-label="Open Instagram" href="...">)
+            const modalRoot = Array.from(document.querySelectorAll(
+                '.tk-modal, .tk-box, .tk-h, [role="dialog"], [class*="modal"]'
+            )).find(isVisible) || null;
+
+            const isPostUrl = (u) => {
+                const clean = (u || '').toLowerCase();
+                return clean.includes('/p/') || clean.includes('/reel/') || clean.includes('/tv/');
+            };
+            const skipPostTask = () => {
+                const closeBtn = document.querySelector('button.xbtn[data-go="feed"], button[data-go="feed"], button.xbtn, [data-go="feed"], button[aria-label="Close"]');
+                if (closeBtn) {
+                    return { status: "skipped_unwanted_task", taskType: "Post Link (Like/Comment)", rect: prepClick(closeBtn) };
+                }
+                return { status: "skipped_unwanted_task", taskType: "Post Link (Like/Comment)" };
+            };
+
+            const openIgBtn = Array.from((modalRoot || document).querySelectorAll(
+                'a[data-go="do-open"], [data-go="do-open"], a.qb[aria-label="Open Instagram"], a[aria-label="Open Instagram"]'
+            )).find(isVisible);
+            if (openIgBtn) {
+                const href = (openIgBtn.getAttribute('href') || openIgBtn.href || '').trim();
+                if (href && href.toLowerCase().includes('instagram.com')) {
+                    if (isPostUrl(href)) {
+                        return skipPostTask();
+                    }
+                    return { status: "found_link", link: href, isDoOpen: true, rect: prepClick(openIgBtn) };
+                }
+            }
+
+            const buildModalFoundResult = (link, fallbackBtn) => {
+                if (openIgBtn && !openIgBtn.disabled) {
+                    return { status: "found_link", link: link, isDoOpen: true, rect: prepClick(openIgBtn) };
+                }
+                if (fallbackBtn && isVisible(fallbackBtn) && !fallbackBtn.disabled) {
+                    return { status: "found_link", link: link, rect: prepClick(fallbackBtn) };
+                }
+                return { status: "found_link", link: link };
+            };
+
+            // Cadangan hanya di dalam modal aktif (jangan pernah ambil link global di halaman feed!)
+            if (modalRoot) {
+                const allCopyBtns = Array.from(modalRoot.querySelectorAll('button[data-copy], [data-copy]'));
+                for (const btn of allCopyBtns) {
+                    let link = (btn.getAttribute('data-copy') || '').trim();
+                    if (link) {
+                        if (!link.includes('instagram.com') && !link.includes('http') && !link.includes(' ') && link.length > 1) {
+                            link = 'https://www.instagram.com/' + link.replace(/^@/, '');
+                        }
+                        if (link.includes('instagram.com')) {
+                            if (isPostUrl(link)) {
+                                return skipPostTask();
+                            }
+                            return buildModalFoundResult(link, btn);
+                        }
+                    }
+                }
+
+                const textLinks = Array.from(modalRoot.querySelectorAll('b, span, p, a, .tk-h'));
+                for (const el of textLinks) {
+                    const t = (el.innerText || el.textContent || '').trim();
+                    if (t.includes('instagram.com/') && !t.includes(' ')) {
+                        const link = t.startsWith('http') ? t : 'https://' + t;
+                        if (!isPostUrl(link)) {
+                            return buildModalFoundResult(link, null);
+                        }
+                    }
+                }
+            }
+
+            // 4. CADANGAN: Jika link tidak ditemukan sama sekali di modal, tetapi tombol Check my follow ada
+            let checkBtn = Array.from(document.querySelectorAll('button[data-go="apicheck"], [data-go="apicheck"]')).find(isVisible);
+            if (!checkBtn) {
+                const btns = Array.from(document.querySelectorAll('button, .btn-p, [role="button"]'));
+                checkBtn = btns.find(b => {
+                    if (!isVisible(b)) return false;
+                    const t = (b.innerText || '').trim().toLowerCase();
+                    return t.includes('check my follow') || t.includes('check again');
+                });
+            }
+            if (checkBtn && !checkBtn.disabled) {
+                return { status: "clicked_check_my_follow", text: (checkBtn.innerText || checkBtn.textContent || '').trim(), rect: prepClick(checkBtn) };
+            }
+
+            // 5. PROTEKSI PENTING: Jika modal task sedang terbuka, JANGAN klik baris di latar belakang feed!
+            const isModalOpen = Array.from(document.querySelectorAll(
+                '.tk-h, .tk-modal, .tk-box, button.xbtn[data-go="feed"], [data-go="start"], [data-go="do-open"], [data-go="apicheck"], [data-go="next"]'
+            )).some(isVisible);
+            if (isModalOpen) {
+                return { status: "waiting_modal", preview: "Modal task aktif sedang memuat..." };
+            }
+
+            // Click available task row (STRICTLY Follow tasks only, ignore Like and Comment)
+            let rows = Array.from(document.querySelectorAll(
+                '.trow, button.trow, a.trow, div.trow, [data-coach="row"], [data-row], [class*="trow"], [class*="task-row"], [class*="taskRow"]'
+            ));
+
+            // Fallback: Jika class .trow tidak ditemukan, cari elemen dengan teks "Follow on Instagram"
+            if (rows.length === 0) {
+                const textNodes = Array.from(document.querySelectorAll('button, a, div[role="button"], div, span, p, h3, h4'));
+                const followNodes = textNodes.filter(el => {
+                    const t = (el.innerText || el.textContent || '').trim().toLowerCase();
+                    return t === 'follow on instagram' || t.startsWith('follow on instagram');
+                });
+                rows = followNodes.map(el => {
+                    return el.closest('button, a, [role="button"], div[tabindex], [class*="row"], .trow') || el;
+                });
+            }
+
+            const getRowTitle = (el) => {
+                const titleEl = el.querySelector('h1, h2, h3, h4, .title, [class*="title"], b, strong');
+                if (titleEl) {
+                    return (titleEl.innerText || titleEl.textContent || '').trim().toLowerCase();
+                }
+                const full = (el.innerText || el.textContent || '').trim().toLowerCase();
+                return full.split('\n')[0] || full.substring(0, 40);
+            };
+
+            // STRICT: Hanya ambil row yang BENAR-BENAR merupakan task Follow
+            let availableRow = rows.find(r => {
+                const title = getRowTitle(r);
+                const full = (r.innerText || r.textContent || '').toLowerCase();
+                const isFollow = /\b(follow|ikuti|berlangganan|подпис)\b/i.test(title) || 
+                                 full.includes('follow on instagram') || 
+                                 full.includes('ikuti di instagram') ||
+                                 /\bfollow\b/i.test(full);
+                const isBad = isUnwantedType(title) || 
+                              isUnwantedType(full) || 
+                              full.includes('paid') || 
+                              full.includes('on review');
+                return isFollow && !isBad;
+            });
+
+            if (availableRow && isVisible(availableRow)) {
+                return {
+                    status: "clicked_row",
+                    text: (availableRow.innerText || availableRow.textContent || '').trim(),
+                    rect: prepClick(availableRow)
+                };
+            }
+
+            // Check if rows exist in feed but ALL of them are Like/Comment tasks
+            if (rows.length > 0 && !availableRow) {
+                return { status: "no_follow_tasks_available" };
+            }
+
+            return {
+                status: "waiting",
+                url: curUrl,
+                title: curTitle,
+                preview: cleanText.substring(0, 100)
+            };
+        })()
+"#;
+
 impl SocialAutomation {
     pub async fn connect(
         worker_id: usize,
@@ -882,315 +1209,7 @@ impl SocialAutomation {
 
     async fn start_task_and_get_link(&mut self) -> Result<String> {
         let wid = self.worker_id;
-        let script = r#"
-        (() => {
-            document.querySelectorAll('[data-pr-click-target]').forEach(e => e.removeAttribute('data-pr-click-target'));
-            const prepClick = (el) => {
-                el.scrollIntoView({ behavior: 'instant', block: 'center' });
-                el.setAttribute('data-pr-click-target', '1');
-                const r = el.getBoundingClientRect();
-                return { x: r.x, y: r.y, width: r.width, height: r.height };
-            };
-
-            const rawHtml = (document.body ? document.body.innerHTML : '').toLowerCase();
-            const rawText = (document.body ? (document.body.innerText || document.body.textContent || '') : '').toLowerCase();
-            const cleanText = rawText.replace(/\s+/g, ' ');
-
-            const curUrl = window.location.href;
-            const curTitle = document.title || '';
-
-            // Check if user is redirected to Login / Auth page
-            const lowerUrl = curUrl.toLowerCase();
-            if (lowerUrl.includes('/login') || lowerUrl.includes('/auth') || lowerUrl.includes('/signin') ||
-                (cleanText.includes('sign in') && cleanText.includes('password') && !cleanText.includes('task'))) {
-                return { status: "not_logged_in", url: curUrl, title: curTitle };
-            }
-
-            // Check if Cloudflare / Bot challenge
-            if (curTitle.toLowerCase().includes('just a moment') ||
-                curTitle.toLowerCase().includes('attention required') ||
-                cleanText.includes('verify you are human') ||
-                cleanText.includes('security check')) {
-                return { status: "cloudflare_challenge", url: curUrl, title: curTitle };
-            }
-
-            // Check for "A break to keep your accounts safe"
-            if (cleanText.includes('a break to keep your account') || cleanText.includes('a break to keep your accounts safe')) {
-                return { status: "account_safety_break" };
-            }
-
-            // Check for "Your follows are being checked"
-            if (cleanText.includes('your follows are being checked') || cleanText.includes('we are checking the follows you have sent')) {
-                return { status: "follows_being_checked" };
-            }
-
-            const isVisible = (el) => {
-                if (!el) return false;
-                const style = window.getComputedStyle(el);
-                if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-                const rect = el.getBoundingClientRect();
-                return (el.offsetParent !== null || style.position === 'fixed') && rect.width > 0 && rect.height > 0;
-            };
-
-            // Check for "We cannot/couldn't find your Instagram account" (hanya pada elemen yang terlihat di layar)
-            const missingAccountEl = Array.from(document.querySelectorAll('b, strong, .alert, .note, .warn, .popup, .modal, [class*="error"], [class*="alert"], p, div, span, h2, h3')).find(el => {
-                if (!isVisible(el)) return false;
-                const t = (el.innerText || '').toLowerCase().replace(/\s+/g, ' ');
-                return t.includes('cannot find your instagram') ||
-                       t.includes('cannot find your account') ||
-                       t.includes("can't find your instagram") ||
-                       t.includes("can't find your account") ||
-                       t.includes("couldn't find your instagram") ||
-                       t.includes("couldn't find your account") ||
-                       t.includes('could not find your instagram') ||
-                       t.includes('could not find your account');
-            });
-            if (missingAccountEl) {
-                return { status: "account_not_found" };
-            }
-
-            // Check for "No tasks on Instagram right now" (hanya jika elemen benar-benar terlihat & tidak ada row aktif)
-            const emptyEl = Array.from(document.querySelectorAll('h1, h2, h3, h4, div, p, span, .alert, .note')).find(el => {
-                const t = (el.innerText || el.textContent || '').trim().toLowerCase();
-                return (t.includes('no tasks on instagram right now') || t.includes('no tasks right now') || t === 'no tasks available')
-                    && el.offsetParent !== null;
-            });
-            const visibleRowCandidates = Array.from(document.querySelectorAll('.trow, button.trow, a.trow, div.trow, [data-coach="row"], [data-row], [class*="trow"]')).filter(r => r.offsetParent !== null);
-            if (emptyEl && visibleRowCandidates.length === 0) {
-                return { status: "no_tasks_right_now" };
-            }
-
-            // Check for "You have another task in progress"
-            const hasTaskInProgress = cleanText.includes('you have another task in progress')
-                || cleanText.includes('finish “follow on instagram”')
-                || cleanText.includes('finish "follow on instagram"')
-                || cleanText.includes('then you can start this one');
-
-            if (hasTaskInProgress) {
-                const btns = Array.from(document.querySelectorAll('button, a, .btn, .btn-p, [role="button"], span.btn'));
-                const openTaskBtn = btns.find(b => {
-                    if (!isVisible(b) || b.disabled) return false;
-                    const t = (b.innerText || b.textContent || '').toLowerCase();
-                    return t.includes('open that task') || t.includes('open task') || t.includes('open this task');
-                });
-
-                if (openTaskBtn) {
-                    return { status: "clicked_open_that_task", rect: prepClick(openTaskBtn) };
-                }
-            }
-
-            // Check for "A little too fast"
-            const hasTooFast = Array.from(document.querySelectorAll('h3, h2, h1, b, strong, p, div, span, .note, .warn, .alert')).some(el => {
-                if (!isVisible(el)) return false;
-                const t = (el.innerText || el.textContent || '').toLowerCase();
-                return t.includes('a little too fast');
-            });
-            if (hasTooFast) {
-                return { status: "detected_too_fast" };
-            }
-
-            // Check "All places are taken" warning
-            const noteWarn = document.querySelector('.note.warn, .note, div.warn');
-            const hasTakenWarning = (noteWarn && isVisible(noteWarn) && (noteWarn.innerText || '').toLowerCase().includes('all places are taken'))
-                || cleanText.includes('all places are taken')
-                || cleanText.includes('someone took the last place');
-
-            if (hasTakenWarning) {
-                let nextBtn = Array.from(document.querySelectorAll('button[data-go="next"], [data-go="next"]')).find(isVisible);
-                if (!nextBtn) {
-                    const btns = Array.from(document.querySelectorAll('button, .btn-p, [role="button"]'));
-                    nextBtn = btns.find(b => isVisible(b) && (b.innerText || '').toLowerCase().includes('next'));
-                }
-                if (nextBtn && !nextBtn.disabled) {
-                    return { status: "places_taken_clicked_next", rect: prepClick(nextBtn) };
-                }
-                return { status: "places_taken_waiting_next" };
-            }
-
-            // Check for unwanted task types (Like on Instagram, Comment on Instagram, etc.)
-            const tkHeader = document.querySelector('.tk-h, [class*="tk-h"]');
-            const modalH2 = document.querySelector('.tk-h h2, h2, h1');
-            const h2Text = modalH2 ? (modalH2.innerText || modalH2.textContent || '').trim().toLowerCase() : '';
-            const headerText = tkHeader ? (tkHeader.innerText || tkHeader.textContent || '').trim().toLowerCase() : '';
-
-            const isUnwantedType = (txt) => {
-                if (!txt) return false;
-                // Pastikan mencocokkan kata aksi task secara utuh (word boundary), bukan substring username seperti @sukardi atau @likeme
-                return /\b(like|likes|suka|sukai|menyukai|comment|comments|komentar|komentari|лайк|коммент)\b/i.test(txt);
-            };
-
-            // If active task modal is for Like or Comment: close it immediately and go back to feed!
-            const modalTitle = h2Text || headerText;
-            if (modalTitle && isUnwantedType(modalTitle)) {
-                const closeBtn = document.querySelector('button.xbtn[data-go="feed"], button[data-go="feed"], button.xbtn, [data-go="feed"], button[aria-label="Close"]');
-                if (closeBtn) {
-                    return { status: "skipped_unwanted_task", taskType: modalTitle, rect: prepClick(closeBtn) };
-                }
-            }
-
-            // 1. Cek tombol Next task (jika task lama sudah terverifikasi dan menunggu Next)
-            let nextBtn = Array.from(document.querySelectorAll('button[data-go="next"], [data-go="next"]')).find(isVisible);
-            if (!nextBtn) {
-                const btns = Array.from(document.querySelectorAll('button, .btn-p, [role="button"]'));
-                nextBtn = btns.find(b => {
-                    if (!isVisible(b)) return false;
-                    const t = (b.innerText || '').toLowerCase().trim();
-                    return t === 'next' || t === 'next task';
-                });
-            }
-            if (nextBtn && !nextBtn.disabled) {
-                return { status: "clicked_next_task", rect: prepClick(nextBtn) };
-            }
-
-            // 2. PRIORITAS UTAMA: Ambil tautan Instagram target agar worker membuka Instagram & FOLLOW DULU!
-            const allCopyBtns = Array.from(document.querySelectorAll('button[data-copy], [data-copy]'));
-            for (const btn of allCopyBtns) {
-                let link = (btn.getAttribute('data-copy') || '').trim();
-                if (link) {
-                    if (!link.includes('instagram.com') && !link.includes('http') && !link.includes(' ') && link.length > 1) {
-                        link = 'https://www.instagram.com/' + link.replace(/^@/, '');
-                    }
-                    if (link.includes('instagram.com')) {
-                        const cleanLink = link.toLowerCase();
-                        if (cleanLink.includes('/p/') || cleanLink.includes('/reel/') || cleanLink.includes('/tv/')) {
-                            const closeBtn = document.querySelector('button.xbtn[data-go="feed"], button[data-go="feed"], button.xbtn, [data-go="feed"], button[aria-label="Close"]');
-                            if (closeBtn) {
-                                return { status: "skipped_unwanted_task", taskType: "Post Link (Like/Comment)", rect: prepClick(closeBtn) };
-                            }
-                            return { status: "skipped_unwanted_task", taskType: "Post Link (Like/Comment)" };
-                        }
-                        if (btn.offsetParent !== null && !btn.disabled) {
-                            return { status: "found_link", link: link, rect: prepClick(btn) };
-                        }
-                        return { status: "found_link", link: link };
-                    }
-                }
-            }
-
-            const aTag = document.querySelector('a[href*="instagram.com"]');
-            if (aTag && aTag.href) {
-                const cleanHref = aTag.href.toLowerCase();
-                // Reject post/reel links (Like or Comment tasks)
-                if (cleanHref.includes('/p/') || cleanHref.includes('/reel/') || cleanHref.includes('/tv/')) {
-                    const closeBtn = document.querySelector('button.xbtn[data-go="feed"], button[data-go="feed"], button.xbtn, [data-go="feed"], button[aria-label="Close"]');
-                    if (closeBtn) {
-                        return { status: "skipped_unwanted_task", taskType: "Post Link (Like/Comment)", rect: prepClick(closeBtn) };
-                    }
-                    return { status: "skipped_unwanted_task", taskType: "Post Link (Like/Comment)" };
-                }
-                return { status: "found_link", link: aTag.href };
-            }
-
-            // Fallback teks link di dalam modal (misal link tertulis di span / p / b)
-            const textLinks = Array.from(document.querySelectorAll('.tk-h, .tk-modal, .tk-box, [class*="modal"] b, [class*="modal"] span, [class*="modal"] p, [class*="modal"] a'));
-            for (const el of textLinks) {
-                const t = (el.innerText || el.textContent || '').trim();
-                if (t.includes('instagram.com/') && !t.includes(' ')) {
-                    const link = t.startsWith('http') ? t : 'https://' + t;
-                    const cleanLink = link.toLowerCase();
-                    if (!cleanLink.includes('/p/') && !cleanLink.includes('/reel/') && !cleanLink.includes('/tv/')) {
-                        return { status: "found_link", link: link };
-                    }
-                }
-            }
-
-            // 3. Klik tombol Start (jika task baru dibuka dan butuh klik Start)
-            const startBtn = document.querySelector('button[data-go="start"], [data-go="start"]');
-            if (startBtn && startBtn.offsetParent !== null && !startBtn.disabled) {
-                if (isUnwantedType(h2Text) || isUnwantedType(headerText)) {
-                    const closeBtn = document.querySelector('button.xbtn[data-go="feed"], button[data-go="feed"], button.xbtn, [data-go="feed"], button[aria-label="Close"]');
-                    if (closeBtn) {
-                        return { status: "skipped_unwanted_task", taskType: h2Text || headerText, rect: prepClick(closeBtn) };
-                    }
-                    return { status: "skipped_unwanted_task", taskType: h2Text || headerText };
-                }
-                return { status: "clicked_start", text: startBtn.innerText.trim(), rect: prepClick(startBtn) };
-            }
-
-            // 4. CADANGAN: Jika link tidak ditemukan sama sekali di modal, tetapi tombol Check my follow ada
-            let checkBtn = Array.from(document.querySelectorAll('button[data-go="apicheck"], [data-go="apicheck"]')).find(isVisible);
-            if (!checkBtn) {
-                const btns = Array.from(document.querySelectorAll('button, .btn-p, [role="button"]'));
-                checkBtn = btns.find(b => {
-                    if (!isVisible(b)) return false;
-                    const t = (b.innerText || '').trim().toLowerCase();
-                    return t.includes('check my follow') || t.includes('check again');
-                });
-            }
-            if (checkBtn && !checkBtn.disabled) {
-                return { status: "clicked_check_my_follow", text: (checkBtn.innerText || checkBtn.textContent || '').trim(), rect: prepClick(checkBtn) };
-            }
-
-            // 5. PROTEKSI PENTING: Jika modal task sedang terbuka, JANGAN klik baris di latar belakang feed!
-            const isModalOpen = Array.from(document.querySelectorAll(
-                '.tk-h, .tk-modal, .tk-box, button.xbtn[data-go="feed"], [data-go="start"], [data-go="apicheck"], [data-go="next"]'
-            )).some(isVisible);
-            if (isModalOpen) {
-                return { status: "waiting_modal", preview: "Modal task aktif sedang memuat..." };
-            }
-
-            // Click available task row (STRICTLY Follow tasks only, ignore Like and Comment)
-            let rows = Array.from(document.querySelectorAll(
-                '.trow, button.trow, a.trow, div.trow, [data-coach="row"], [data-row], [class*="trow"], [class*="task-row"], [class*="taskRow"]'
-            ));
-
-            // Fallback: Jika class .trow tidak ditemukan, cari elemen dengan teks "Follow on Instagram"
-            if (rows.length === 0) {
-                const textNodes = Array.from(document.querySelectorAll('button, a, div[role="button"], div, span, p, h3, h4'));
-                const followNodes = textNodes.filter(el => {
-                    const t = (el.innerText || el.textContent || '').trim().toLowerCase();
-                    return t === 'follow on instagram' || t.startsWith('follow on instagram');
-                });
-                rows = followNodes.map(el => {
-                    return el.closest('button, a, [role="button"], div[tabindex], [class*="row"], .trow') || el;
-                });
-            }
-
-            const getRowTitle = (el) => {
-                const titleEl = el.querySelector('h1, h2, h3, h4, .title, [class*="title"], b, strong');
-                if (titleEl) {
-                    return (titleEl.innerText || titleEl.textContent || '').trim().toLowerCase();
-                }
-                const full = (el.innerText || el.textContent || '').trim().toLowerCase();
-                return full.split('\n')[0] || full.substring(0, 40);
-            };
-
-            // STRICT: Hanya ambil row yang BENAR-BENAR merupakan task Follow
-            let availableRow = rows.find(r => {
-                const title = getRowTitle(r);
-                const full = (r.innerText || r.textContent || '').toLowerCase();
-                const isFollow = /\b(follow|ikuti|berlangganan|подпис)\b/i.test(title) || 
-                                 full.includes('follow on instagram') || 
-                                 full.includes('ikuti di instagram') ||
-                                 /\bfollow\b/i.test(full);
-                const isBad = isUnwantedType(title) || 
-                              isUnwantedType(full) || 
-                              full.includes('paid') || 
-                              full.includes('on review');
-                return isFollow && !isBad;
-            });
-
-            if (availableRow && isVisible(availableRow)) {
-                return {
-                    status: "clicked_row",
-                    text: (availableRow.innerText || availableRow.textContent || '').trim(),
-                    rect: prepClick(availableRow)
-                };
-            }
-
-            // Check if rows exist in feed but ALL of them are Like/Comment tasks
-            if (rows.length > 0 && !availableRow) {
-                return { status: "no_follow_tasks_available" };
-            }
-
-            return {
-                status: "waiting",
-                url: curUrl,
-                title: curTitle,
-                preview: cleanText.substring(0, 100)
-            };
-        })()
-        "#;
+        let script = PR_START_TASK_JS;
 
         let mut resuming_unfinished = self.pending_unfinished_task;
         let mut open_task_clicks: u8 = 0;
@@ -1236,7 +1255,38 @@ impl SocialAutomation {
                     }
                     if let Some(link) = res.get("link").and_then(Value::as_str) {
                         if res.get("rect").is_some() {
+                            let is_do_open = res.get("isDoOpen").and_then(Value::as_bool).unwrap_or(false);
+                            if is_do_open {
+                                let _ = self.pr_browser.evaluate(r#"
+                                    (() => {
+                                        if (!window.__prBlockDoOpenNav) {
+                                            window.__prBlockDoOpenNav = (e) => {
+                                                if (e.target && e.target.closest && e.target.closest('[data-go="do-open"], a[aria-label="Open Instagram"]')) {
+                                                    e.preventDefault();
+                                                }
+                                            };
+                                        }
+                                        window.addEventListener('click', window.__prBlockDoOpenNav, false);
+                                        if (!window.__prOrigWindowOpen) {
+                                            window.__prOrigWindowOpen = window.open;
+                                        }
+                                        window.open = () => null;
+                                    })()
+                                "#).await;
+                            }
                             let _ = self.click_pr_rect_or_fallback(&res).await;
+                            if is_do_open {
+                                let _ = self.pr_browser.evaluate(r#"
+                                    (() => {
+                                        if (window.__prBlockDoOpenNav) {
+                                            window.removeEventListener('click', window.__prBlockDoOpenNav, false);
+                                        }
+                                        if (window.__prOrigWindowOpen) {
+                                            window.open = window.__prOrigWindowOpen;
+                                        }
+                                    })()
+                                "#).await;
+                            }
                         }
                         return Ok(link.to_string());
                     }
@@ -1621,8 +1671,16 @@ impl SocialAutomation {
                     return Ok(PrCheckResolution::Completed);
                 }
                 PrCheckDomState::ModalClosed => {
-                    crate::tui::worker_log(wid, format!("Modal task tertutup bersih di feed ({reason})"));
-                    return Ok(PrCheckResolution::Completed);
+                    if should_accept_modal_closed(check_clicks) {
+                        crate::tui::worker_log(wid, format!("Modal task tertutup bersih di feed ({reason})"));
+                        return Ok(PrCheckResolution::Completed);
+                    }
+                    crate::tui::worker_log(
+                        wid,
+                        format!("Modal task tidak terbuka / sudah tertutup sebelum Check my follow ({reason})"),
+                    );
+                    self.pending_unfinished_task = false;
+                    anyhow::bail!("PR_MODAL_NOT_OPEN: Modal task tidak terbuka sebelum Check my follow ({reason})");
                 }
                 PrCheckDomState::OpenThatTask => {
                     if clicked_open_task {
@@ -1655,7 +1713,14 @@ impl SocialAutomation {
                                 tokio::time::sleep(Duration::from_millis(if self.fast_mode { 250 } else { 600 })).await;
                                 return Ok(PrCheckResolution::Completed);
                             }
-                            PrCheckDomState::ModalClosed => return Ok(PrCheckResolution::Completed),
+                            PrCheckDomState::ModalClosed => {
+                                if should_accept_modal_closed(check_clicks) {
+                                    crate::tui::worker_log(wid, format!("Modal task tertutup bersih di feed ({reason})"));
+                                    return Ok(PrCheckResolution::Completed);
+                                }
+                                self.pending_unfinished_task = false;
+                                anyhow::bail!("PR_MODAL_NOT_OPEN: Modal task tertutup sebelum Check my follow ({reason})");
+                            }
                             PrCheckDomState::FollowsBeingChecked => anyhow::bail!("FOLLOWS_BEING_CHECKED: Your follows are being checked"),
                             PrCheckDomState::SafetyBreak => anyhow::bail!("SAFETY_BREAK_DETECTED: A break to keep your accounts safe"),
                             PrCheckDomState::AccountNotFound => anyhow::bail!("ACCOUNT_NOT_FOUND: We cannot find your Instagram account"),
@@ -2519,6 +2584,10 @@ pub fn should_take_ten_task_cooldown(fast_mode: bool, completed: usize, max_task
     fast_mode && completed > 0 && completed % 10 == 0 && max_tasks.map_or(true, |m| completed < m)
 }
 
+pub fn should_accept_modal_closed(check_clicks: u8) -> bool {
+    check_clicks > 0
+}
+
 const PR_CHECK_STATE_JS: &str = r#"
 (() => {
     document.querySelectorAll('[data-pr-click-target]').forEach(e => e.removeAttribute('data-pr-click-target'));
@@ -2822,5 +2891,22 @@ mod tests {
         assert!(PR_CHECK_STATE_JS.contains("data-go=\"apicheck\""));
         assert!(PR_CHECK_STATE_JS.contains("checkBtn.disabled"));
         assert!(PR_CHECK_STATE_JS.contains("modal_closed"));
+    }
+
+    #[test]
+    fn start_task_js_uses_do_open_after_start_and_never_queries_global_ig_links() {
+        let start_pos = PR_START_TASK_JS.find("data-go=\"start\"").expect("start button selector");
+        let do_open_pos = PR_START_TASK_JS.find("data-go=\"do-open\"").expect("do-open selector");
+        assert!(start_pos < do_open_pos, "Start must be checked before do-open");
+        assert!(PR_START_TASK_JS.contains("aria-label=\"Open Instagram\""));
+        assert!(PR_START_TASK_JS.contains("buildModalFoundResult"));
+        assert!(!PR_START_TASK_JS.contains("document.querySelector('a[href*=\"instagram.com\"]')"));
+    }
+
+    #[test]
+    fn should_accept_modal_closed_requires_at_least_one_check_click() {
+        assert!(!should_accept_modal_closed(0));
+        assert!(should_accept_modal_closed(1));
+        assert!(should_accept_modal_closed(3));
     }
 }
