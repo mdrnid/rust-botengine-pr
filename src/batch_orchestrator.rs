@@ -184,7 +184,10 @@ pub mod win_zorder {
             ) -> BOOL;
             fn GetForegroundWindow() -> HWND;
             fn SetForegroundWindow(hWnd: HWND) -> BOOL;
+            fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
         }
+
+        const SW_RESTORE: i32 = 9;
 
         struct EnumData {
             target_pid: u32,
@@ -306,6 +309,46 @@ pub mod win_zorder {
 
         pub fn current_foreground_raw() -> isize {
             unsafe { GetForegroundWindow() as isize }
+        }
+
+        pub fn bring_endpoint_to_front_now(endpoint: &str) {
+            let Some(port) = parse_port(endpoint) else {
+                return;
+            };
+            let pid = port_pids().lock().ok().and_then(|m| m.get(&port).copied());
+            let Some(pid) = pid else {
+                return;
+            };
+            let handles = find_visible_windows(pid);
+            if handles.is_empty() {
+                return;
+            }
+            let fg = unsafe { GetForegroundWindow() };
+            let cur_tid = unsafe { GetCurrentThreadId() };
+            let fg_tid = if !fg.is_null() {
+                unsafe { GetWindowThreadProcessId(fg, std::ptr::null_mut()) }
+            } else {
+                0
+            };
+            if fg_tid != 0 && fg_tid != cur_tid {
+                unsafe { AttachThreadInput(cur_tid, fg_tid, 1) };
+            }
+            for hwnd in handles {
+                unsafe {
+                    if IsIconic(hwnd) != 0 {
+                        ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    SetForegroundWindow(hwnd);
+                }
+            }
+            if fg_tid != 0 && fg_tid != cur_tid {
+                unsafe { AttachThreadInput(cur_tid, fg_tid, 0) };
+            }
+        }
+
+        pub async fn bring_endpoint_to_front(endpoint: &str) {
+            ensure_endpoint_pid(endpoint).await;
+            bring_endpoint_to_front_now(endpoint);
         }
 
         fn resolve_non_worker_foreground_raw() -> isize {
@@ -465,6 +508,8 @@ pub mod win_zorder {
         pub fn current_foreground_raw() -> isize { 0 }
         pub fn spawn_send_to_back_watcher(_target_pid: u32, _prev_fg_raw: isize) {}
         pub async fn ensure_endpoint_pid(_endpoint: &str) {}
+        pub fn bring_endpoint_to_front_now(_endpoint: &str) {}
+        pub async fn bring_endpoint_to_front(_endpoint: &str) {}
         pub fn ensure_below_non_worker(_endpoint: &str) {}
         pub fn begin_background_tab_switch(_endpoint: &str) -> BackgroundTabSwitchGuard {
             BackgroundTabSwitchGuard
@@ -473,8 +518,9 @@ pub mod win_zorder {
 
     #[allow(unused_imports)]
     pub use imp::{
-        begin_background_tab_switch, current_foreground_raw, ensure_below_non_worker,
-        ensure_endpoint_pid, spawn_send_to_back_watcher, BackgroundTabSwitchGuard,
+        begin_background_tab_switch, bring_endpoint_to_front, current_foreground_raw,
+        ensure_below_non_worker, ensure_endpoint_pid, spawn_send_to_back_watcher,
+        BackgroundTabSwitchGuard,
     };
 }
 

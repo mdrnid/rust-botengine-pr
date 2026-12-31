@@ -291,11 +291,17 @@ async def upload_single_photo(cdp, image_path, caption, post_index, total_posts)
     await asyncio.sleep(0.6)
     await close_open_modal(cdp)
 
-    create_pt = await cdp.eval_js(FIND_CREATE_RECT_JS)
+    create_pt = None
+    for _ in range(40):
+        create_pt = await cdp.eval_js(FIND_CREATE_RECT_JS)
+        if create_pt:
+            break
+        await asyncio.sleep(0.5)
+
     if not create_pt:
         url = await cdp.eval_js("location.href")
         raise RuntimeError(
-            f"Tombol 'Create / Post' tidak terlihat di halaman ({url}). Pastikan sidebar Instagram terlihat dan sudah login."
+            f"Tombol 'Create / Post' tidak terlihat di halaman ({url}) setelah menunggu loading. Pastikan sidebar Instagram terlihat dan sudah login."
         )
 
     print(f"1. Klik tombol Create/Post ({create_pt['via']}) via CDP...")

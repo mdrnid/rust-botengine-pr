@@ -17,6 +17,10 @@ profiles/
 .env
 *.env
 credentials.json
+data/ig_register.json
+ig_register.json
+data/Instagram_Auto.xlsx
+data/Instagram_Auto*.xlsx
 
 # Editor & OS artifacts
 .vscode/

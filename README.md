@@ -182,6 +182,40 @@ Alur kerja `auto-follow` (Stealth Engine):
 16. **Batch Cooldown:** Istirahat 90–180 detik setiap 12–20 task selesai.
 17. **Session Limit:** Istirahat panjang 15–30 menit setelah mencapai target session (default ~80 task).
 
+### Registrasi Akun Instagram Sequential + OTP Gmail IMAP (`register-ig`)
+
+Registrasi akun Instagram satu per satu (sequential, bukan paralel) memakai Gmail alias `+tag` acak, password bernomor, dan pengambilan kode OTP lewat IMAP Gmail.
+
+1. Salin config contoh lalu isi Gmail + App Password (Gmail wajib 2FA + App Password 16 karakter, dan IMAP aktif):
+   ```powershell
+   Copy-Item ig_register.example.json data\ig_register.json
+   ```
+2. Secara default `register-ig` meluncurkan Chrome sendiri dengan **profil baru per akun** di `profiles/ig_register/<username>` (tidak memakai session/profil Chrome yang sudah ada), lalu menutupnya setelah akun selesai. Untuk memakai Chrome yang sudah terbuka di `--endpoint`, tambahkan `--use-existing-browser`.
+   ```powershell
+   # Lihat rencana akun tanpa menyentuh browser
+   cargo run --release -- register-ig --dry-run
+
+   # Mulai registrasi berurutan (auto-launch Chrome + profil baru per akun)
+   cargo run --release -- register-ig
+
+   # Batasi jumlah akun untuk sesi ini
+   cargo run --release -- register-ig --max 3
+
+   # Pakai Chrome yang sudah jalan di --endpoint (mis. 9237) bila memang mau
+   cargo run --release -- --endpoint http://127.0.0.1:9237 register-ig --use-existing-browser --max 1
+   ```
+   Kalau akun berstatus `need_verify`, jalankan lagi Chrome dengan profil akun itu untuk verifikasi manual:
+   ```powershell
+   & "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --user-data-dir="$PWD\profiles\ig_register\hunk_res03" --remote-debugging-port=9237 "https://www.instagram.com/"
+   ```
+   Path profil akun juga dicatat di kolom `Catatan` spreadsheet lokal.
+- Tiap akun memakai alias unik `nama+igxxxxxx@gmail.com`, password sama untuk semua akun (`base_password` dipakai apa adanya; kalau mau nomor urut otomatis pakai placeholder `{n}`, mis. `Rahasia{n}`), nama, dan tanggal lahir acak (bisa dipatok lewat field `birthday`/`names`).
+- Username jika `username_prefix` diisi akan berurutan sesuai `username_number_start` + `username_number_pad` (mis. `hunk_res` + start `2` + pad `2` → `hunk_res02`, `hunk_res03`, dst). Tanpa `username_prefix`, username dibuat acak dari nama.
+- OTP diambil otomatis dari email Instagram baru di INBOX via IMAP (batas tunggu `otp_timeout_secs`).
+- Kredensial akun yang berhasil/gagal dicatat di `data/ig_register_accounts.jsonl`; screenshot & HTML halaman saat gagal disimpan di `logs/`.
+- Akun yang berhasil dibuat (termasuk yang butuh verifikasi manual, status `need_verify`) otomatis ditambahkan ke spreadsheet lokal `data/Instagram_Auto.xlsx` tab `Instagram Auto` melalui `tools/ig_register_sheet.py` (atur lewat field `local_sheet` di config). Percobaan gagal hanya dicatat di JSONL.
+- Antar akun ada jeda acak (`delay_min_secs`..`delay_max_secs`); cookie & storage Instagram dibersihkan sebelum akun berikutnya.
+
 ### Element & Coordinate Actions
 
 ```powershell

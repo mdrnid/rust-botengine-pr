@@ -1,6 +1,7 @@
 mod batch_orchestrator;
 mod browser;
 mod cdp;
+mod ig_register;
 mod input;
 mod inspector;
 mod logger;
@@ -221,6 +222,25 @@ enum Command {
         full_log: bool,
     },
 
+    /// Register Instagram accounts one-by-one using Gmail alias (+tag) and IMAP OTP
+    RegisterIg {
+        /// Path to JSON config file (gmails + app passwords, base password, dll)
+        #[arg(long, default_value = "data/ig_register.json")]
+        config: String,
+
+        /// Maximum number of accounts to register this run (overrides config max_accounts)
+        #[arg(long)]
+        max: Option<usize>,
+
+        /// Only print the generated account plan, without touching the browser
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+
+        /// Attach to the Chrome at --endpoint instead of launching a fresh profile per account
+        #[arg(long, default_value_t = false)]
+        use_existing_browser: bool,
+    },
+
     /// Start lightweight all-Rust web monitoring server (accessible on local network / WiFi)
     Web {
         /// Host to bind to (default: 0.0.0.0 for LAN/WiFi access)
@@ -359,6 +379,23 @@ async fn main() -> Result<()> {
         ).await;
     }
 
+    if let Command::RegisterIg {
+        config,
+        max,
+        dry_run,
+        use_existing_browser,
+    } = cli.command
+    {
+        return ig_register::run_register(
+            &cli.endpoint,
+            &config,
+            max,
+            dry_run,
+            use_existing_browser,
+        )
+        .await;
+    }
+
     if let Command::Web { bind, port } = cli.command {
         return server::run_server(bind, port).await;
     }
@@ -447,6 +484,7 @@ async fn main() -> Result<()> {
         }
         Command::AutoFollow { .. } => unreachable!(),
         Command::BatchFollow { .. } => unreachable!(),
+        Command::RegisterIg { .. } => unreachable!(),
         Command::Web { .. } => unreachable!(),
     }
 
