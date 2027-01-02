@@ -652,6 +652,7 @@ impl SocialAutomation {
         let mut errors: usize = 0;
         let mut consecutive_errors: usize = 0;
         let mut consecutive_stuck_errors: usize = 0;
+        let mut consecutive_action_restricted: usize = 0;
         let mut session_completed: usize = 0;
         let mut pr_missing_quick_reloads: u8 = 0;
         let mut pr_missing_waited_one_min: bool = false;
@@ -721,6 +722,7 @@ impl SocialAutomation {
                     session_completed += 1;
                     consecutive_errors = 0;
                     consecutive_stuck_errors = 0;
+                    consecutive_action_restricted = 0;
                     self.pending_unfinished_task = false;
                     pr_missing_quick_reloads = 0;
                     pr_missing_waited_one_min = false;
@@ -860,23 +862,41 @@ impl SocialAutomation {
                     }
 
                     if let Some(detail) = err_msg.strip_prefix("INSTAGRAM_ACTION_RESTRICTED:").map(|s| s.trim().to_string()) {
-                        let ig_label = if self.ig_username.is_empty() {
-                            "RESTRICTED".to_string()
-                        } else {
-                            format!("@{} (RESTRICTED)", self.ig_username)
-                        };
+                        consecutive_action_restricted += 1;
+                        if consecutive_action_restricted >= 10 {
+                            let ig_label = if self.ig_username.is_empty() {
+                                "RESTRICTED".to_string()
+                            } else {
+                                format!("@{} (RESTRICTED)", self.ig_username)
+                            };
+                            crate::tui::update_worker(
+                                wid,
+                                Some((completed, target_total)),
+                                Some("RESTRICTED"),
+                                Some(&ig_label),
+                                Some("SLEEP: IG Limit 10x berturut-turut"),
+                            );
+                            crate::tui::worker_log(wid, format!("SLEEP: Warning 'We limit how often' muncul 10x berturut-turut! ({detail}) — nyalakan manual di localhost:8888 setelah pulih"));
+                            let total_secs = session_start.elapsed().as_secs();
+                            let _ = self.logger.write_summary(completed, errors, total_secs);
+                            crate::server::record_verification_alert(wid, &self.ig_username, "Instagram Try Again Later", &detail).await;
+                            return Ok(LoopResult::InstagramActionRestricted(detail));
+                        }
+
                         crate::tui::update_worker(
                             wid,
                             Some((completed, target_total)),
-                            Some("RESTRICTED"),
-                            Some(&ig_label),
-                            Some("SLEEP: IG Try Again Later / Limit"),
+                            Some("RETRY"),
+                            None,
+                            Some(&format!("IG Limit ({consecutive_action_restricted}/10)")),
                         );
-                        crate::tui::worker_log(wid, format!("SLEEP: Follow IG gagal & muncul warning Try Again Later / Limit! ({detail}) — nyalakan manual di localhost:8888 setelah pulih"));
-                        let total_secs = session_start.elapsed().as_secs();
-                        let _ = self.logger.write_summary(completed, errors, total_secs);
-                        crate::server::record_verification_alert(wid, &self.ig_username, "Instagram Try Again Later", &detail).await;
-                        return Ok(LoopResult::InstagramActionRestricted(detail));
+                        crate::tui::worker_log(wid, format!("Warning IG limit ({consecutive_action_restricted}/10 berturut-turut): {detail} — reload PR.Social & lanjut..."));
+                        let _ = self.focus_tab(ActiveTab::PrSocial).await;
+                        let _ = self.pr_browser.navigate("https://www.pr.social/tasks").await;
+                        self.ensure_background_zorder();
+                        let err_wait = if self.fast_mode { 2 } else { 5 };
+                        tokio::time::sleep(Duration::from_secs(err_wait)).await;
+                        continue;
                     }
 
                     if let Some(detail) = err_msg.strip_prefix("INSTAGRAM_LOGIN_REQUIRED:").map(|s| s.trim().to_string()) {
