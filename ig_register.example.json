@@ -11,6 +11,23 @@
   "username_number_start": 1,
   "username_number_pad": 2,
   "alias_prefix": "ig",
+  "alias_mode": "plus",
+  "alias_domains": [],
+  "alias_base_names": [
+    "hunkres",
+    "hunkgans",
+    "hunkarya"
+  ],
+  "alias_name_every": 5,
+  "alias_number_pad": 2,
+  "max_consecutive_failures": 3,
+  "timezones": [
+    "Asia/Jakarta",
+    "Asia/Makassar",
+    "Asia/Jayapura"
+  ],
+  "locale": "en-US",
+  "proxies": [],
   "accounts_per_gmail": 2,
   "max_accounts": 2,
   "delay_min_secs": 25,
@@ -20,5 +37,15 @@
     "enabled": true,
     "path": "data/Instagram_Auto.xlsx",
     "sheet_name": "Instagram Auto"
-  }
+  },
+  "simplelogin_api_key": "",
+  "username_base_names": [
+    "hunk_res",
+    "hunk_gans",
+    "hunk_arya",
+    "hunk_wulan",
+    "hunk_fajar"
+  ],
+  "username_name_every": 5,
+  "alias_list": []
 }

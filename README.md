@@ -209,7 +209,7 @@ Registrasi akun Instagram satu per satu (sequential, bukan paralel) memakai Gmai
    & "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --user-data-dir="$PWD\profiles\ig_register\hunk_res03" --remote-debugging-port=9237 "https://www.instagram.com/"
    ```
    Path profil akun juga dicatat di kolom `Catatan` spreadsheet lokal.
-- Tiap akun memakai alias unik `nama+igxxxxxx@gmail.com`, password sama untuk semua akun (`base_password` dipakai apa adanya; kalau mau nomor urut otomatis pakai placeholder `{n}`, mis. `Rahasia{n}`), nama, dan tanggal lahir acak (bisa dipatok lewat field `birthday`/`names`).
+- Tiap akun memakai alias unik sesuai `alias_mode`: `plus` → `nama+igxxxxxx@gmail.com`; `dot` → titik acak di Gmail (`n.a.m.a@...`); `domain` → `igxxxxxxxx@domainkamu` memakai `alias_domains` (catch-all forwarding ke Gmail yang terdaftar di `gmails`). Password sama untuk semua akun (`base_password` dipakai apa adanya; kalau mau nomor urut otomatis pakai placeholder `{n}`, mis. `Rahasia{n}`), nama, dan tanggal lahir acak (bisa dipatok lewat field `birthday`/`names`).
 - Username jika `username_prefix` diisi akan berurutan sesuai `username_number_start` + `username_number_pad` (mis. `hunk_res` + start `2` + pad `2` → `hunk_res02`, `hunk_res03`, dst). Tanpa `username_prefix`, username dibuat acak dari nama.
 - OTP diambil otomatis dari email Instagram baru di INBOX via IMAP (batas tunggu `otp_timeout_secs`).
 - Kredensial akun yang berhasil/gagal dicatat di `data/ig_register_accounts.jsonl`; screenshot & HTML halaman saat gagal disimpan di `logs/`.

@@ -60,7 +60,6 @@ function Get-StatusJson {
     # 2. Temukan semua profil worker yang ada di $HOME
     $homeDir = [System.Environment]::GetFolderPath('UserProfile')
     $localIds = [System.Collections.Generic.SortedSet[int]]::new()
-    $modalIds = [System.Collections.Generic.SortedSet[int]]::new()
 
     # Default local workers 1..8
     1..8 | ForEach-Object { $null = $localIds.Add($_) }
@@ -70,27 +69,7 @@ function Get-StatusJson {
     Get-ChildItem -Path $homeDir -Directory -Filter ".browser-automation-profile-*" -ErrorAction SilentlyContinue | ForEach-Object {
         if ($_.Name -match '\.browser-automation-profile-(\d+)') {
             $id = [int]$matches[1]
-            if ($id -ge 20) {
-                $null = $modalIds.Add($id)
-            } else {
-                $null = $localIds.Add($id)
-            }
-        }
-    }
-
-    # Default Modal workers: 20 s/d 23 (4 Batch, 1 Worker each)
-    20..23 | ForEach-Object { $null = $modalIds.Add($_) }
-
-    # Cek berkas session cookies JSON di folder modal_deploy
-    $modalDeployDir = Join-Path $PSScriptRoot "modal_deploy"
-    $modalSessions = @{}
-    if (Test-Path $modalDeployDir) {
-        Get-ChildItem -Path $modalDeployDir -Filter "session_worker_*.json" -ErrorAction SilentlyContinue | ForEach-Object {
-            if ($_.Name -match 'session_worker_(\d+)\.json') {
-                $id = [int]$matches[1]
-                $null = $modalIds.Add($id)
-                $modalSessions[$id] = $true
-            }
+            $null = $localIds.Add($id)
         }
     }
 
@@ -126,37 +105,6 @@ function Get-StatusJson {
         }
     }
 
-    # Scan status modal workers
-    $modalWorkers = @()
-    foreach ($wid in $modalIds) {
-        $p = 9221 + $wid
-        $online = $activePorts.Contains($p)
-        $hasSession = if ($modalSessions.ContainsKey($wid)) { $true } else { $false }
-        $prFound = $false
-        $igFound = $false
-
-        if ($online) {
-            try {
-                $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$p/json/list" -Method Get -TimeoutSec 1 -ErrorAction SilentlyContinue
-                if ($resp) {
-                    $prTab = $resp | Where-Object { $_.url -like "*pr.social*" } | Select-Object -First 1
-                    $igTab = $resp | Where-Object { $_.url -like "*instagram.com*" } | Select-Object -First 1
-                    if ($prTab) { $prFound = $true }
-                    if ($igTab) { $igFound = $true }
-                }
-            } catch {}
-        }
-
-        $modalWorkers += @{
-            id = $wid
-            port = $p
-            online = $online
-            hasSession = $hasSession
-            prFound = $prFound
-            igFound = $igFound
-        }
-    }
-
     # Logs
     $recentLogs = @()
     $logDir = Join-Path $PSScriptRoot "logs"
@@ -185,7 +133,6 @@ function Get-StatusJson {
         engineRunning = $engineRunning
         enginePid = $enginePid
         localWorkers = $localWorkers
-        modalWorkers = $modalWorkers
         recentLogs = $recentLogs
     }
 
@@ -555,24 +502,14 @@ $htmlPage = @'
         <header>
             <div class="title">
                 <h1>PR.Social Multi-Cluster Control Center</h1>
-                <p>Dashboard Manajemen Worker Lokal & Modal.com Cloud Cluster</p>
+                <p>Dashboard Manajemen Worker Lokal</p>
             </div>
             <div id="engineStatus" class="status-badge offline">
                 <span>&#9679;</span> Local Engine: STOPPED
             </div>
         </header>
 
-        <!-- Navigation Tabs -->
-        <div class="tabs-nav">
-            <button class="tab-btn active" id="btnTabLocal" onclick="switchTab('local')">
-                &#128421; Project Utama (Worker Lokal)
-            </button>
-            <button class="tab-btn modal-tab" id="btnTabModal" onclick="switchTab('modal')">
-                &#9729;&#65039; Modal.com Cloud Cluster
-            </button>
-        </div>
-
-        <!-- ================= TAB 1: LOCAL WORKERS ================= -->
+        <!-- ================= LOCAL WORKERS ================= -->
         <div class="tab-content active" id="tabLocal">
             <div class="config-card">
                 <div class="config-header">
@@ -641,64 +578,6 @@ $htmlPage = @'
             </div>
         </div>
 
-        <!-- ================= TAB 2: MODAL.COM CLOUD ================= -->
-        <div class="tab-content" id="tabModal">
-            <div class="config-card" style="border-color: rgba(168, 85, 247, 0.4);">
-                <div class="config-header">
-                    <span style="font-size: 18px;">&#9729;&#65039;</span>
-                    <h2 style="color: #c084fc;">Rotasi Batch di Cloud Modal.com (Ultra-Hemat ~600MB)</h2>
-                </div>
-                <div class="config-grid">
-                    <div class="form-group" style="grid-column: span 2;">
-                        <label for="modalWorkersList">Daftar Worker untuk Rotasi Bergantian (Pisahkan dengan koma):</label>
-                        <input type="text" id="modalWorkersList" value="20, 21, 22, 23" placeholder="Contoh: 20, 21, 22, 23" />
-                        <span style="font-size: 11px; color: var(--text-muted);">Default: 4 Batch, 1 Worker bergantian secara otomatis.</span>
-                    </div>
-                    <div class="form-group">
-                        <label for="modalTasks">Target Task / Worker</label>
-                        <input type="number" id="modalTasks" value="20" min="5" max="200" step="5" />
-                    </div>
-                    <div class="form-group">
-                        <label for="modalCooldown">Jeda Antar-Worker (detik)</label>
-                        <input type="number" id="modalCooldown" value="45" min="10" max="300" step="5" />
-                    </div>
-                </div>
-                <div style="font-size: 12px; color: #a855f7; margin-top: 8px;">
-                    🔄 <b>Mode: Looping Nonstop (4 Batch Berputar Terus)</b> — Setelah Worker selesai target task, container otomatis beralih ke Worker berikutnya dan mengulang kembali tanpa henti.
-                </div>
-                <div style="display: flex; gap: 12px; margin-top: 16px; flex-wrap: wrap;">
-                    <button class="btn-purple" onclick="launchModalBatch(true)">
-                        &#128640; Jalankan di Modal Cloud (Background / Detach)
-                    </button>
-                    <button class="btn-purple" style="background: rgba(168, 85, 247, 0.2); border: 1px solid var(--purple);" onclick="launchModalBatch(false)">
-                        &#128187; Jalankan di Terminal
-                    </button>
-                    <button class="btn-danger" onclick="stopModal()">
-                        &#128721; Hentikan Modal
-                    </button>
-                    <button onclick="window.open('https://modal.com/apps', '_blank')">
-                        &#127760; Buka Dashboard modal.com/apps
-                    </button>
-                </div>
-            </div>
-
-            <div class="add-worker-bar" style="border-color: rgba(168, 85, 247, 0.3);">
-                <div>
-                    <b style="color: #c084fc; font-size: 13px;">Tambah Modal Worker Baru:</b>
-                    <span style="color: var(--text-muted); font-size: 12px; margin-left: 6px;">Bebas buat worker cloud berapapun (ID 20, 21, 22, 23, 24, dst.).</span>
-                </div>
-                <div style="display: flex; gap: 8px; align-items: center;">
-                    <label style="font-size: 12px; color: var(--text-muted);">Worker ID:</label>
-                    <input type="number" id="newModalWorkerId" value="24" min="20" max="99" />
-                    <button class="btn-purple" onclick="addModalWorker()">+ Buka Chrome (Login)</button>
-                </div>
-            </div>
-
-            <div class="batch-grid" id="modalBatchContainer">
-                <!-- Modal workers populated by JS -->
-            </div>
-        </div>
-
         <div class="logs-panel">
             <h2>Aktivitas Task Terakhir (Live Logs)</h2>
             <div id="logsContainer">
@@ -709,15 +588,6 @@ $htmlPage = @'
 
     <script>
         let isFetching = false;
-        let activeTab = 'local';
-
-        function switchTab(tab) {
-            activeTab = tab;
-            document.getElementById('btnTabLocal').className = tab === 'local' ? 'tab-btn active' : 'tab-btn';
-            document.getElementById('btnTabModal').className = tab === 'modal' ? 'tab-btn active modal-tab' : 'tab-btn';
-            document.getElementById('tabLocal').className = tab === 'local' ? 'tab-content active' : 'tab-content';
-            document.getElementById('tabModal').className = tab === 'modal' ? 'tab-content active' : 'tab-content';
-        }
 
         async function refreshData() {
             if (isFetching) return;
@@ -820,39 +690,7 @@ $htmlPage = @'
                 }
             }
 
-            // 2. Render Modal Cloud Workers
-            const modalContainer = document.getElementById('modalBatchContainer');
-            modalContainer.innerHTML = '';
-
-            data.modalWorkers.forEach(w => {
-                const statusPill = w.online ? `<span class="pill green">ONLINE (Port ${w.port})</span>` : `<span class="pill purple">MODAL PROFILE</span>`;
-                const sessionTag = w.hasSession ? `<span class="tab-tag ok">&#9989; Session Cookies Siap</span>` : `<span class="tab-tag missing">&#9888;&#65039; Perlu Ekstrak Cookies</span>`;
-
-                const card = document.createElement('div');
-                card.className = 'batch-card';
-                card.style.borderColor = 'rgba(168, 85, 247, 0.3)';
-                card.innerHTML = `
-                    <div class="batch-header">
-                        <span class="batch-title purple">WORKER #${w.id} (CLOUD)</span>
-                        <span style="font-size: 11px; color: var(--text-muted);">Port: ${w.port}</span>
-                    </div>
-                    <div class="worker-item">
-                        <div class="worker-top">
-                            <span class="worker-name">Worker #${w.id}</span>
-                            ${statusPill}
-                        </div>
-                        <div class="worker-meta">Profil: .browser-automation-profile-${w.id}</div>
-                        <div class="worker-tabs">${sessionTag}</div>
-                        <div class="worker-actions" style="flex-direction: column; gap: 6px;">
-                            <button class="btn-sm btn-purple" onclick="launchModalChrome(${w.id})">&#127760; Buka Chrome</button>
-                            <button class="btn-sm" style="border-color: var(--purple); color: #c084fc;" onclick="exportModalSession(${w.id})">&#128137; Ekstrak & Upload Cookies</button>
-                        </div>
-                    </div>
-                `;
-                modalContainer.appendChild(card);
-            });
-
-            // 3. Render Logs
+            // 2. Render Logs
             const logsEl = document.getElementById('logsContainer');
             if (data.recentLogs && data.recentLogs.length > 0) {
                 logsEl.innerHTML = data.recentLogs.map(l => {
@@ -885,53 +723,6 @@ $htmlPage = @'
             const id = parseInt(document.getElementById('newLocalWorkerId').value);
             if (!id || id <= 0) { alert("Masukkan ID yang valid!"); return; }
             launchWorker(id);
-        }
-
-        async function launchModalChrome(id) {
-            try {
-                const res = await fetch(`/api/modal-launch?id=${id}`);
-                const data = await res.json();
-                alert(data.message);
-                refreshData();
-            } catch (err) { alert("Error: " + err); }
-        }
-
-        async function addModalWorker() {
-            const id = parseInt(document.getElementById('newModalWorkerId').value);
-            if (!id || id <= 0) { alert("Masukkan ID yang valid!"); return; }
-            launchModalChrome(id);
-        }
-
-        async function exportModalSession(id) {
-            try {
-                const res = await fetch(`/api/modal-export?id=${id}`);
-                const data = await res.json();
-                alert(data.message);
-                setTimeout(refreshData, 2000);
-            } catch (err) { alert("Error: " + err); }
-        }
-
-        async function launchModalBatch(detach) {
-            const workers = document.getElementById('modalWorkersList').value || '20';
-            const tasks = document.getElementById('modalTasks').value || 50;
-            const cd = document.getElementById('modalCooldown').value || 60;
-            const detachParam = detach ? 1 : 0;
-
-            try {
-                const res = await fetch(`/api/modal-start-batch?workers=${encodeURIComponent(workers)}&tasks=${tasks}&cooldown=${cd}&detach=${detachParam}`);
-                const data = await res.json();
-                alert(data.message);
-            } catch (err) { alert("Error: " + err); }
-        }
-
-        async function stopModal() {
-            if (confirm("Hentikan bot yang sedang berjalan di Modal Cloud?")) {
-                try {
-                    const res = await fetch('/api/modal-stop');
-                    const data = await res.json();
-                    alert(data.message);
-                } catch (err) { alert("Error: " + err); }
-            }
         }
 
         async function resetWorkerProfile(id) {
@@ -1050,48 +841,6 @@ try {
             elseif ($rawUrl -eq "/api/stop") {
                 Get-Process -Name "rust-browser-click-engine" -ErrorAction SilentlyContinue | Stop-Process -Force
                 $res = @{ success = $true; message = "Engine bot berhasil dihentikan." }
-                $response.ContentType = "application/json; charset=utf-8"
-                $buffer = [System.Text.Encoding]::UTF8.GetBytes(($res | ConvertTo-Json))
-            }
-            elseif ($rawUrl -like "/api/modal-launch?id=*") {
-                $mId = [int]($rawUrl.Split("=")[1])
-                $scriptPath = Join-Path $PSScriptRoot "modal_deploy\start-modal-worker.ps1"
-                Start-Process powershell -ArgumentList "-NoExit", "-File", "`"$scriptPath`"", "-Id", $mId
-                $res = @{ success = $true; message = "Membuka Chrome Worker #$mId di laptop untuk login baru..." }
-                $response.ContentType = "application/json; charset=utf-8"
-                $buffer = [System.Text.Encoding]::UTF8.GetBytes(($res | ConvertTo-Json))
-            }
-            elseif ($rawUrl -like "/api/modal-export?id=*") {
-                $mId = [int]($rawUrl.Split("=")[1])
-                $workDir = Join-Path $PSScriptRoot "modal_deploy"
-                Start-Process powershell -ArgumentList "-NoExit", "-Command", "Set-Location '$workDir'; python export_session.py --worker-id $mId"
-                $res = @{ success = $true; message = "Mengekstrak & mengunggah cookies Worker #$mId ke Modal Cloud..." }
-                $response.ContentType = "application/json; charset=utf-8"
-                $buffer = [System.Text.Encoding]::UTF8.GetBytes(($res | ConvertTo-Json))
-            }
-            elseif ($rawUrl -like "/api/modal-start-batch?*") {
-                $params = @{}
-                $query = $rawUrl.Substring($rawUrl.IndexOf('?') + 1)
-                $query.Split('&') | ForEach-Object {
-                    $pair = $_.Split('=')
-                    if ($pair.Length -eq 2) {
-                        $params[$pair[0]] = [System.Uri]::UnescapeDataString($pair[1])
-                    }
-                }
-                $wList = if ($params.ContainsKey('workers')) { $params['workers'] } else { "20" }
-                $tasks = if ($params.ContainsKey('tasks')) { $params['tasks'] } else { "50" }
-                $cooldown = if ($params.ContainsKey('cooldown')) { $params['cooldown'] } else { "60" }
-                $detachFlag = if ($params.ContainsKey('detach') -and $params['detach'] -eq '1') { "--detach" } else { "" }
-
-                $workDir = Join-Path $PSScriptRoot "modal_deploy"
-                Start-Process powershell -ArgumentList "-NoExit", "-Command", "Set-Location '$workDir'; modal run $detachFlag modal_app.py --workers-list '$wList' --tasks $tasks --cycles 0 --cooldown $cooldown"
-                $res = @{ success = $true; message = "Rotasi batch Modal diluncurkan (Looping Nonstop): workers=[$wList], target=$tasks task/worker." }
-                $response.ContentType = "application/json; charset=utf-8"
-                $buffer = [System.Text.Encoding]::UTF8.GetBytes(($res | ConvertTo-Json))
-            }
-            elseif ($rawUrl -eq "/api/modal-stop") {
-                Start-Process powershell -ArgumentList "-NoExit", "-Command", "modal app stop pr-social-bot"
-                $res = @{ success = $true; message = "Perintah stop dikirim ke Modal.com Cloud." }
                 $response.ContentType = "application/json; charset=utf-8"
                 $buffer = [System.Text.Encoding]::UTF8.GetBytes(($res | ConvertTo-Json))
             }

@@ -47,6 +47,14 @@ fn default_username_number_pad() -> usize {
     2
 }
 
+fn default_alias_name_every() -> usize {
+    5
+}
+
+fn default_alias_number_pad() -> usize {
+    2
+}
+
 fn default_true() -> bool {
     true
 }
@@ -87,6 +95,23 @@ pub struct GmailCredential {
     pub app_password: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AliasMode {
+    Plus,
+    Dot,
+    Domain,
+    Simplelogin,
+    Akunlama,
+    List,
+}
+
+impl Default for AliasMode {
+    fn default() -> Self {
+        AliasMode::Plus
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct FixedBirthday {
     pub day: u32,
@@ -102,8 +127,34 @@ pub struct RegisterConfig {
     pub base_password: String,
     #[serde(default = "default_alias_prefix", alias = "aliasPrefix")]
     pub alias_prefix: String,
+    #[serde(default, alias = "aliasMode")]
+    pub alias_mode: AliasMode,
+    #[serde(default, alias = "aliasDomains")]
+    pub alias_domains: Vec<String>,
+    #[serde(default, alias = "aliasBaseNames")]
+    pub alias_base_names: Vec<String>,
+    #[serde(default = "default_alias_name_every", alias = "aliasNameEvery")]
+    pub alias_name_every: usize,
+    #[serde(default = "default_alias_number_pad", alias = "aliasNumberPad")]
+    pub alias_number_pad: usize,
+    #[serde(default, alias = "maxConsecutiveFailures")]
+    pub max_consecutive_failures: Option<usize>,
+    #[serde(default)]
+    pub timezones: Vec<String>,
+    #[serde(default)]
+    pub locale: Option<String>,
+    #[serde(default)]
+    pub proxies: Vec<String>,
+    #[serde(default, alias = "simpleloginApiKey")]
+    pub simplelogin_api_key: Option<String>,
+    #[serde(default, alias = "aliasList")]
+    pub alias_list: Vec<String>,
     #[serde(default, alias = "usernamePrefix")]
     pub username_prefix: Option<String>,
+    #[serde(default, alias = "usernameBaseNames")]
+    pub username_base_names: Vec<String>,
+    #[serde(default = "default_alias_name_every", alias = "usernameNameEvery")]
+    pub username_name_every: usize,
     #[serde(default = "default_username_number_start", alias = "usernameNumberStart")]
     pub username_number_start: u64,
     #[serde(default = "default_username_number_pad", alias = "usernameNumberPad")]
@@ -145,6 +196,8 @@ impl Birthday {
 struct AccountPlan {
     sequence: u64,
     username_number: u64,
+    alias_number: u64,
+    alias_base: Option<String>,
     gmail: String,
     app_password: String,
     alias_email: String,
@@ -203,12 +256,294 @@ fn random_tag(len: usize) -> String {
     out
 }
 
-fn generate_alias(email: &str, prefix: &str) -> String {
+fn generate_dot_alias(local: &str) -> String {
+    let chars: Vec<char> = local.chars().filter(|c| *c != '.').collect();
+    if chars.len() < 2 {
+        return local.to_string();
+    }
+    let mut out = String::with_capacity(local.len() + 4);
+    let mut inserted = false;
+    for (i, ch) in chars.iter().enumerate() {
+        out.push(*ch);
+        if i + 1 < chars.len() && rand::rng().random_range(0..100) < 38 {
+            out.push('.');
+            inserted = true;
+        }
+    }
+    if !inserted {
+        out = format!("{}.{}", chars[0], chars[1..].iter().collect::<String>());
+    }
+    out
+}
+
+fn pick_alias_domain(domains: &[String]) -> Option<String> {
+    let valid: Vec<String> = domains
+        .iter()
+        .map(|d| d.trim().trim_start_matches('@').to_string())
+        .filter(|d| !d.is_empty())
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    let idx = rand::rng().random_range(0..valid.len());
+    Some(valid[idx].clone())
+}
+
+fn username_base_for_number(cfg: &RegisterConfig, username_number: u64) -> Option<String> {
+    if cfg.username_base_names.is_empty() || cfg.username_name_every == 0 {
+        return None;
+    }
+    let pool: Vec<String> = cfg
+        .username_base_names
+        .iter()
+        .map(|n| sanitize_username_base(n))
+        .filter(|n| !n.is_empty())
+        .collect();
+    if pool.is_empty() {
+        return None;
+    }
+    let base_idx = ((username_number.saturating_sub(cfg.username_number_start)) as usize
+        / cfg.username_name_every.max(1))
+        % pool.len();
+    Some(pool[base_idx].clone())
+}
+
+fn username_for_number(cfg: &RegisterConfig, full_name: &str, username_number: u64) -> String {
+    let base = username_base_for_number(cfg, username_number).or_else(|| cfg.username_prefix.clone());
+    generate_username(base.as_deref(), full_name, username_number, cfg.username_number_pad)
+}
+
+fn sanitize_alias_base(raw: &str) -> String {
+    let filtered: String = raw
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_')
+        .collect();
+    let trimmed = filtered.trim_matches('.').trim_matches('_');
+    if trimmed.is_empty() {
+        "user".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn build_named_alias(
+    gmail_email: &str,
+    mode: AliasMode,
+    domains: &[String],
+    base: &str,
+    number: u64,
+    pad_width: usize,
+) -> String {
+    let tag = format!(
+        "{}{:0width$}",
+        base,
+        number,
+        width = pad_width.clamp(1, 6)
+    );
+    match mode {
+        AliasMode::Domain => {
+            if let Some(alias_domain) = pick_alias_domain(domains) {
+                format!("{tag}@{alias_domain}")
+            } else {
+                let trimmed = gmail_email.trim();
+                let (local, domain) = trimmed.split_once('@').unwrap_or((trimmed, "gmail.com"));
+                let local_base = local.split('+').next().unwrap_or(local);
+                format!("{local_base}+{tag}@{domain}")
+            }
+        }
+        AliasMode::Plus => {
+            let trimmed = gmail_email.trim();
+            let (local, domain) = trimmed.split_once('@').unwrap_or((trimmed, "gmail.com"));
+            let local_base = local.split('+').next().unwrap_or(local);
+            format!("{local_base}+{tag}@{domain}")
+        }
+        AliasMode::Dot => generate_alias(gmail_email, "ig", AliasMode::Dot, domains),
+        AliasMode::Simplelogin => String::new(),
+        AliasMode::Akunlama => generate_akunlama_alias(),
+        AliasMode::List => String::new(),
+    }
+}
+
+fn valid_alias_list(cfg: &RegisterConfig) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in &cfg.alias_list {
+        let alias = raw.trim().to_lowercase();
+        if alias.contains('@') && !out.iter().any(|a| a == &alias) {
+            out.push(alias);
+        }
+    }
+    out
+}
+
+fn generate_akunlama_alias() -> String {
+    let first = FIRST_NAMES[rand::rng().random_range(0..FIRST_NAMES.len())].to_lowercase();
+    let last = LAST_NAMES[rand::rng().random_range(0..LAST_NAMES.len())].to_lowercase();
+    let num = rand::rng().random_range(100u32..=9999u32);
+    format!("{first}-{last}-{num}@akunlama.com")
+}
+
+fn generate_alias(email: &str, prefix: &str, mode: AliasMode, domains: &[String]) -> String {
     let trimmed = email.trim();
     let (local, domain) = trimmed.split_once('@').unwrap_or((trimmed, "gmail.com"));
     let local_base = local.split('+').next().unwrap_or(local);
-    let tag = random_tag(6);
-    format!("{local_base}+{prefix}{tag}@{domain}")
+    match mode {
+        AliasMode::Plus => format!("{local_base}+{prefix}{}@{domain}", random_tag(6)),
+        AliasMode::Dot => format!("{}@{domain}", generate_dot_alias(local_base)),
+        AliasMode::Domain => {
+            if let Some(alias_domain) = pick_alias_domain(domains) {
+                let p = if prefix.trim().is_empty() {
+                    "ig"
+                } else {
+                    prefix.trim()
+                };
+                format!("{p}{}@{alias_domain}", random_tag(8))
+            } else {
+                format!("{local_base}+{prefix}{}@{domain}", random_tag(6))
+            }
+        }
+        AliasMode::Simplelogin => String::new(),
+        AliasMode::Akunlama => generate_akunlama_alias(),
+        AliasMode::List => String::new(),
+    }
+}
+
+async fn fetch_akunlama_otp(
+    alias: &str,
+    timeout: Duration,
+    skip_keys: &HashSet<String>,
+) -> Result<(String, String)> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36")
+        .build()
+        .context("Gagal membuat HTTP client akunlama")?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match client
+            .get("https://akunlama.com/api/list")
+            .query(&[("recipient", alias)])
+            .header("Accept", "application/json")
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                if let Ok(items) = resp.json::<Value>().await {
+                    if let Some(arr) = items.as_array() {
+                        let mut candidates: Vec<&Value> = arr.iter().collect();
+                        candidates.sort_by(|a, b| {
+                            let ta = a.get("timestamp").and_then(Value::as_f64).unwrap_or(0.0);
+                            let tb = b.get("timestamp").and_then(Value::as_f64).unwrap_or(0.0);
+                            tb.partial_cmp(&ta).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        for item in candidates {
+                            let key = item
+                                .pointer("/storage/key")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let region = item
+                                .pointer("/storage/region")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if key.is_empty() || region.is_empty() || skip_keys.contains(key) {
+                                continue;
+                            }
+                            let from = item
+                                .pointer("/message/headers/from")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let to = item
+                                .pointer("/message/headers/to")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let subject = item
+                                .pointer("/message/headers/subject")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let preview = item.get("preview").and_then(Value::as_str).unwrap_or("");
+                            if !to.to_lowercase().contains(&alias.to_lowercase()) {
+                                continue;
+                            }
+                            let meta_lower = format!("{from} {subject} {preview}").to_lowercase();
+                            if !meta_lower.contains("instagram") {
+                                continue;
+                            }
+                            let mut text = format!("{subject}\n{preview}\n");
+                            if let Ok(html_resp) = client
+                                .get("https://akunlama.com/api/getHtml")
+                                .query(&[("region", region), ("key", key)])
+                                .send()
+                                .await
+                            {
+                                if let Ok(html) = html_resp.text().await {
+                                    text.push_str(&strip_html_tags(&html));
+                                }
+                            }
+                            if let Some(code) = extract_otp_code(&text) {
+                                return Ok((code, key.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "OTP tidak ditemukan di inbox akunlama.com dalam {} detik untuk {alias}.",
+                timeout.as_secs()
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+async fn create_simplelogin_alias(cfg: &RegisterConfig, note: &str) -> Result<String> {
+    let raw_key = cfg
+        .simplelogin_api_key
+        .clone()
+        .filter(|k| !k.trim().is_empty())
+        .context("simplelogin_api_key belum diisi di config")?;
+    let key = raw_key.trim().to_string();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(25))
+        .build()
+        .context("Gagal membuat HTTP client SimpleLogin")?;
+    let mut last_err = String::new();
+    for attempt in 1..=3 {
+        let response = client
+            .post("https://app.simplelogin.io/api/alias/random/new")
+            .header("Authentication", &key)
+            .header("Authorization", format!("Bearer {key}"))
+            .header("Accept", "application/json")
+            .json(&json!({ "note": note }))
+            .send()
+            .await;
+        match response {
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if status.is_success() {
+                    if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                        if let Some(alias) = value.get("alias").and_then(Value::as_str) {
+                            if alias.contains('@') {
+                                return Ok(alias.to_string());
+                            }
+                        }
+                    }
+                    last_err = format!("respon API tidak berisi alias: {}", text.chars().take(200).collect::<String>());
+                } else {
+                    last_err = format!("HTTP {}: {}", status.as_u16(), text.chars().take(200).collect::<String>());
+                }
+            }
+            Err(e) => last_err = format!("request error: {e}"),
+        }
+        if attempt < 3 {
+            tokio::time::sleep(Duration::from_millis(1200 * attempt as u64)).await;
+        }
+    }
+    bail!("Gagal membuat alias SimpleLogin: {last_err}")
 }
 
 fn format_password(base: &str, sequence: u64) -> String {
@@ -404,23 +739,27 @@ async fn append_to_local_sheet(
     }
 }
 
-fn existing_success_count(path: &Path) -> u64 {
+fn existing_max_username_number(path: &Path) -> u64 {
     let Ok(content) = std::fs::read_to_string(path) else {
         return 0;
     };
     content
         .lines()
-        .filter(|line| {
-            serde_json::from_str::<Value>(line)
-                .ok()
-                .and_then(|v| {
-                    v.get("status")
-                        .and_then(Value::as_str)
-                        .map(|s| s == "success")
-                })
-                .unwrap_or(false)
+        .filter_map(|line| {
+            let v: Value = serde_json::from_str(line).ok()?;
+            let username = v.get("username").and_then(Value::as_str)?;
+            let digits: String = username
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            digits.parse::<u64>().ok()
         })
-        .count() as u64
+        .max()
+        .unwrap_or(0)
 }
 
 fn append_record(path: &Path, record: &AccountRecord) -> Result<()> {
@@ -453,6 +792,10 @@ fn build_plans(
     if valid_gmails.is_empty() {
         bail!("Daftar 'gmails' di config kosong.");
     }
+    let alias_list = valid_alias_list(cfg);
+    if cfg.alias_mode == AliasMode::List && alias_list.is_empty() {
+        bail!("alias_mode 'list' dipilih tapi 'alias_list' kosong/tidak valid.");
+    }
     let per_gmail = cfg.accounts_per_gmail.max(1);
     let default_total = valid_gmails.len().saturating_mul(per_gmail);
     let cap = max_override
@@ -470,12 +813,46 @@ fn build_plans(
         let sequence = cfg.password_number_start + base_offset + index;
         let username_number = cfg.username_number_start + base_offset + index;
         let full_name = pick_full_name(cfg);
-        let username = generate_username(
-            cfg.username_prefix.as_deref(),
-            &full_name,
-            username_number,
-            cfg.username_number_pad,
-        );
+        let username = username_for_number(cfg, &full_name, username_number);
+        let alias_base = if !cfg.alias_base_names.is_empty() && cfg.alias_name_every > 0 {
+            let pool: Vec<String> = cfg
+                .alias_base_names
+                .iter()
+                .map(|n| sanitize_alias_base(n))
+                .filter(|n| !n.is_empty())
+                .collect();
+            if pool.is_empty() {
+                None
+            } else {
+                let base_idx = ((username_number.saturating_sub(cfg.username_number_start)) as usize
+                    / cfg.alias_name_every.max(1))
+                    % pool.len();
+                Some(pool[base_idx].clone())
+            }
+        } else {
+            None
+        };
+        let alias_email = if cfg.alias_mode == AliasMode::List {
+            alias_list[idx % alias_list.len()].clone()
+        } else if cfg.alias_mode == AliasMode::Simplelogin {
+            String::new()
+        } else if let Some(ref base) = alias_base {
+            build_named_alias(
+                email,
+                cfg.alias_mode,
+                &cfg.alias_domains,
+                base,
+                username_number,
+                cfg.alias_number_pad,
+            )
+        } else {
+            generate_alias(
+                email,
+                &cfg.alias_prefix,
+                cfg.alias_mode,
+                &cfg.alias_domains,
+            )
+        };
         let birthday = match &cfg.birthday {
             Some(b) => Birthday {
                 day: b.day.clamp(1, 31),
@@ -487,9 +864,11 @@ fn build_plans(
         plans.push(AccountPlan {
             sequence,
             username_number,
+            alias_number: username_number,
+            alias_base,
             gmail: email.to_string(),
             app_password: gmail.app_password.clone(),
-            alias_email: generate_alias(email, &cfg.alias_prefix),
+            alias_email,
             password: format_password(&cfg.base_password, sequence),
             username,
             full_name,
@@ -510,12 +889,371 @@ fn pick_free_local_port() -> Result<u16> {
     Ok(port)
 }
 
-fn launch_register_chrome(profile_dir: &Path, port: u16) -> Result<std::process::Child> {
+struct RegisterFingerprint {
+    seed: u32,
+    webgl_vendor: &'static str,
+    webgl_renderer: &'static str,
+    cores: u32,
+    memory: u32,
+    screen_w: u32,
+    screen_h: u32,
+    window_w: u32,
+    window_h: u32,
+    timezone: String,
+    locale: String,
+}
+
+const FP_PRESETS: &[(&str, &str, u32, u32, u32, u32)] = &[
+    (
+        "Google Inc. (NVIDIA)",
+        "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        8,
+        8,
+        1920,
+        1080,
+    ),
+    (
+        "Google Inc. (Intel)",
+        "ANGLE (Intel, Intel(R) UHD Graphics 630 (0x00003E92) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        4,
+        8,
+        1366,
+        768,
+    ),
+    (
+        "Google Inc. (NVIDIA)",
+        "ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 (0x00001F82) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        12,
+        8,
+        2560,
+        1440,
+    ),
+    (
+        "Google Inc. (AMD)",
+        "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        6,
+        8,
+        1536,
+        864,
+    ),
+    (
+        "Google Inc. (Intel)",
+        "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x00009A49) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        8,
+        8,
+        1600,
+        900,
+    ),
+    (
+        "Google Inc. (AMD)",
+        "ANGLE (AMD, Radeon RX 580 Series (0x000067DF) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        6,
+        8,
+        1440,
+        900,
+    ),
+    (
+        "Google Inc. (NVIDIA)",
+        "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 (0x00002882) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        16,
+        8,
+        1920,
+        1080,
+    ),
+    (
+        "Google Inc. (Intel)",
+        "ANGLE (Intel, Intel(R) UHD Graphics 770 (0x00004680) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        12,
+        8,
+        1920,
+        1080,
+    ),
+];
+
+fn fingerprint_for_plan(cfg: &RegisterConfig, plan: &AccountPlan) -> RegisterFingerprint {
+    let seed64 = plan
+        .username_number
+        .wrapping_mul(2654435761)
+        .wrapping_add(plan.alias_number.wrapping_mul(40503))
+        ^ 0x9e37_79b9_7f4a_7c15;
+    let seed = ((seed64 ^ (seed64 >> 32)) & 0xffff_ffff) as u32;
+    let preset = FP_PRESETS[(seed as usize) % FP_PRESETS.len()];
+    let tz_list: Vec<&str> = if cfg.timezones.is_empty() {
+        vec!["Asia/Jakarta", "Asia/Makassar", "Asia/Jayapura"]
+    } else {
+        cfg.timezones
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let timezone = if tz_list.is_empty() {
+        "Asia/Jakarta".to_string()
+    } else {
+        tz_list[((seed as usize) / 7) % tz_list.len()].to_string()
+    };
+    let locale = cfg
+        .locale
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "en-US".to_string());
+    let screen_w = preset.4;
+    let screen_h = preset.5;
+    let width_ratio = 0.74 + ((seed % 17) as f64) / 100.0;
+    let height_ratio = 0.74 + (((seed / 17) % 15) as f64) / 100.0;
+    let window_w = ((screen_w as f64 * width_ratio) as u32).clamp(1050, 1500);
+    let window_h = ((screen_h as f64 * height_ratio) as u32).clamp(680, 940);
+    RegisterFingerprint {
+        seed,
+        webgl_vendor: preset.0,
+        webgl_renderer: preset.1,
+        cores: preset.2,
+        memory: preset.3.min(8),
+        screen_w,
+        screen_h,
+        window_w,
+        window_h,
+        timezone,
+        locale,
+    }
+}
+
+fn build_stealth_js(fp: &RegisterFingerprint) -> String {
+    let mut js = STEALTH_JS.to_string();
+    js = js.replace("__SEED__", &fp.seed.to_string());
+    js = js.replace(
+        "__VENDOR__",
+        &serde_json::to_string(fp.webgl_vendor).unwrap_or_else(|_| "\"\"".to_string()),
+    );
+    js = js.replace(
+        "__RENDERER__",
+        &serde_json::to_string(fp.webgl_renderer).unwrap_or_else(|_| "\"\"".to_string()),
+    );
+    js = js.replace("__CORES__", &fp.cores.to_string());
+    js = js.replace("__MEMORY__", &fp.memory.to_string());
+    js = js.replace("__SCREEN_W__", &fp.screen_w.to_string());
+    js = js.replace("__SCREEN_H__", &fp.screen_h.to_string());
+    js = js.replace(
+        "__LANG__",
+        &serde_json::to_string(&fp.locale).unwrap_or_else(|_| "\"en-US\"".to_string()),
+    );
+    js
+}
+
+const STEALTH_JS: &str = r#"
+(() => {
+  const seed = (__SEED__) >>> 0;
+  const webglVendor = __VENDOR__;
+  const webglRenderer = __RENDERER__;
+  const cores = __CORES__;
+  const memory = __MEMORY__;
+  const screenW = __SCREEN_W__;
+  const screenH = __SCREEN_H__;
+  const lang = __LANG__;
+  const define = (obj, prop, value) => {
+    try { Object.defineProperty(obj, prop, { get: () => value, configurable: true }); } catch (e) {}
+  };
+  define(Navigator.prototype, 'webdriver', false);
+  define(Navigator.prototype, 'languages', [lang, 'en']);
+  define(Navigator.prototype, 'language', lang);
+  define(Navigator.prototype, 'hardwareConcurrency', cores);
+  define(Navigator.prototype, 'deviceMemory', memory);
+  define(Navigator.prototype, 'platform', 'Win32');
+  define(Navigator.prototype, 'vendor', 'Google Inc.');
+  define(Navigator.prototype, 'maxTouchPoints', 0);
+  try {
+    if (window.chrome && !window.chrome.runtime) {
+      window.chrome.runtime = { connect: () => ({}), sendMessage: () => {} };
+    }
+  } catch (e) {}
+  try {
+    const mkPlugin = (name, filename, desc) => ({
+      name, filename, description: desc, length: 0,
+      item: () => null, namedItem: () => null,
+    });
+    const plugins = [
+      mkPlugin('PDF Viewer', 'internal-pdf-viewer', 'Portable Document Format'),
+      mkPlugin('Chrome PDF Viewer', 'internal-pdf-viewer', 'Portable Document Format'),
+      mkPlugin('Chromium PDF Viewer', 'internal-pdf-viewer', 'Portable Document Format'),
+      mkPlugin('Microsoft Edge PDF Viewer', 'internal-pdf-viewer', 'Portable Document Format'),
+      mkPlugin('WebKit built-in PDF', 'internal-pdf-viewer', 'Portable Document Format'),
+    ];
+    plugins.item = (i) => plugins[i] || null;
+    plugins.namedItem = (n) => plugins.find((p) => p.name === n) || null;
+    plugins.refresh = () => {};
+    define(Navigator.prototype, 'plugins', plugins);
+    const mimes = [{ type: 'application/pdf', suffixes: 'pdf', description: 'Portable Document Format', enabledPlugin: plugins[0] }];
+    mimes.item = (i) => mimes[i] || null;
+    mimes.namedItem = (n) => mimes.find((m) => m.type === n) || null;
+    define(Navigator.prototype, 'mimeTypes', mimes);
+  } catch (e) {}
+  try {
+    const origQuery = window.Permissions && Permissions.prototype && Permissions.prototype.query;
+    if (origQuery) {
+      Permissions.prototype.query = function (params) {
+        return origQuery.call(this, params).then((res) => {
+          if (params && params.name === 'notifications') {
+            return new Proxy(res, {
+              get(target, prop) {
+                if (prop === 'state') return 'prompt';
+                const v = target[prop];
+                return typeof v === 'function' ? v.bind(target) : v;
+              },
+            });
+          }
+          return res;
+        }).catch(() => origQuery.call(this, params));
+      };
+    }
+  } catch (e) {}
+  try {
+    const scr = window.screen;
+    Object.defineProperties(scr, {
+      width: { get: () => screenW, configurable: true },
+      height: { get: () => screenH, configurable: true },
+      availWidth: { get: () => screenW, configurable: true },
+      availHeight: { get: () => screenH - 40, configurable: true },
+      colorDepth: { get: () => 24, configurable: true },
+      pixelDepth: { get: () => 24, configurable: true },
+    });
+  } catch (e) {}
+  try {
+    const patchGL = (proto) => {
+      if (!proto) return;
+      const orig = proto.getParameter;
+      proto.getParameter = function (p) {
+        if (p === 37445) return webglVendor;
+        if (p === 37446) return webglRenderer;
+        return orig.apply(this, arguments);
+      };
+    };
+    if (window.WebGLRenderingContext) patchGL(WebGLRenderingContext.prototype);
+    if (window.WebGL2RenderingContext) patchGL(WebGL2RenderingContext.prototype);
+  } catch (e) {}
+  const mulberry = (a) => () => {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  try {
+    const rnd = mulberry(seed);
+    const origGetImageData = CanvasRenderingContext2D.prototype.getImageData;
+    CanvasRenderingContext2D.prototype.getImageData = function (x, y, w, h) {
+      const data = origGetImageData.call(this, x, y, w, h);
+      try {
+        const d = data.data;
+        const limit = Math.min(d.length, 64);
+        for (let i = 0; i < limit; i += 4) {
+          d[i] = (d[i] + Math.floor(rnd() * 3)) & 255;
+        }
+      } catch (e) {}
+      return data;
+    };
+  } catch (e) {}
+  try {
+    if (window.AnalyserNode && AnalyserNode.prototype.getFloatFrequencyData) {
+      const rnd = mulberry((seed ^ 0x9e3779b9) >>> 0);
+      const orig = AnalyserNode.prototype.getFloatFrequencyData;
+      AnalyserNode.prototype.getFloatFrequencyData = function (arr) {
+        orig.apply(this, arguments);
+        try {
+          for (let i = 0; i < Math.min(arr.length, 16); i++) arr[i] += (rnd() - 0.5) * 0.0001;
+        } catch (e) {}
+      };
+    }
+  } catch (e) {}
+  try {
+    const nativeToString = Function.prototype.toString;
+    const patched = new WeakSet();
+    const origGL = WebGLRenderingContext && WebGLRenderingContext.prototype.getParameter;
+    const origGID = CanvasRenderingContext2D.prototype.getImageData;
+    const origQuery = window.Permissions && Permissions.prototype && Permissions.prototype.query;
+    if (origGL) patched.add(WebGLRenderingContext.prototype.getParameter);
+    if (WebGL2RenderingContext && WebGL2RenderingContext.prototype.getParameter) patched.add(WebGL2RenderingContext.prototype.getParameter);
+    if (origGID) patched.add(CanvasRenderingContext2D.prototype.getImageData);
+    if (origQuery) patched.add(Permissions.prototype.query);
+    Function.prototype.toString = function () {
+      if (patched.has(this)) return 'function ' + (this.name || '') + '() { [native code] }';
+      return nativeToString.call(this);
+    };
+  } catch (e) {}
+})();
+"#;
+
+async fn apply_fingerprint(
+    browser: &Browser,
+    cfg: &RegisterConfig,
+    plan: &AccountPlan,
+) -> RegisterFingerprint {
+    let fp = fingerprint_for_plan(cfg, plan);
+    let _ = browser
+        .cdp
+        .command(
+            "Emulation.setTimezoneOverride",
+            json!({ "timezoneId": fp.timezone }),
+        )
+        .await;
+    let _ = browser
+        .cdp
+        .command("Emulation.setLocaleOverride", json!({ "locale": fp.locale }))
+        .await;
+    let _ = browser
+        .cdp
+        .command(
+            "Emulation.setHardwareConcurrencyOverride",
+            json!({ "hardwareConcurrency": fp.cores }),
+        )
+        .await;
+    let js = build_stealth_js(&fp);
+    let _ = browser
+        .cdp
+        .command(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": js }),
+        )
+        .await;
+    fp
+}
+
+fn rand_f64(min: f64, max: f64) -> f64 {
+    if max <= min {
+        min
+    } else {
+        rand::rng().random_range(min..=max)
+    }
+}
+
+async fn human_warmup(browser: &Browser) {
+    let _ = input::human_move_to(
+        browser,
+        rand_f64(280.0, 720.0),
+        rand_f64(180.0, 420.0),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(rand_range(250, 700))).await;
+    let _ = input::human_scroll(browser, rand_f64(100.0, 260.0)).await;
+    tokio::time::sleep(Duration::from_millis(rand_range(450, 1100))).await;
+    let _ = input::human_move_to(
+        browser,
+        rand_f64(320.0, 680.0),
+        rand_f64(160.0, 380.0),
+    )
+    .await;
+}
+
+fn launch_register_chrome(
+    profile_dir: &Path,
+    port: u16,
+    proxy: Option<&str>,
+    window_w: u32,
+    window_h: u32,
+) -> Result<std::process::Child> {
     let chrome = crate::batch_orchestrator::find_chrome_binary()
         .context("Chrome/Brave tidak ditemukan untuk register-ig")?;
     std::fs::create_dir_all(profile_dir)
         .with_context(|| format!("Gagal membuat profil Chrome: {}", profile_dir.display()))?;
-    let args = vec![
+    let mut args = vec![
         format!("--remote-debugging-port={port}"),
         "--remote-debugging-address=127.0.0.1".to_string(),
         format!("--user-data-dir={}", profile_dir.display()),
@@ -533,9 +1271,14 @@ fn launch_register_chrome(profile_dir: &Path, port: u16) -> Result<std::process:
         "--disable-default-apps".to_string(),
         "--disable-component-update".to_string(),
         "--mute-audio".to_string(),
-        "--window-size=1366,900".to_string(),
-        SIGNUP_URL.to_string(),
+        format!("--window-size={window_w},{window_h}"),
+        "--lang=en-US".to_string(),
     ];
+    if let Some(proxy) = proxy.map(|p| p.trim()).filter(|p| !p.is_empty()) {
+        args.push(format!("--proxy-server={proxy}"));
+        args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string());
+    }
+    args.push(SIGNUP_URL.to_string());
     std::process::Command::new(&chrome)
         .args(&args)
         .spawn()
@@ -567,6 +1310,65 @@ async fn stop_register_chrome(port: u16, mut child: std::process::Child) {
     let _ = child.wait();
 }
 
+fn is_pid_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        if let Ok(out) = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            return text.contains(&pid.to_string());
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+}
+
+struct InstanceLock {
+    path: std::path::PathBuf,
+}
+
+impl InstanceLock {
+    fn acquire() -> Result<Self> {
+        let path = std::path::PathBuf::from("data/ig_register.lock");
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        if path.exists() {
+            let pid = std::fs::read_to_string(&path)
+                .unwrap_or_default()
+                .trim()
+                .parse::<u32>()
+                .unwrap_or(0);
+            if pid > 0 && is_pid_alive(pid) {
+                bail!(
+                    "register-ig lain sedang berjalan (PID {pid}). Hentikan dulu sebelum menjalankan lagi supaya email OTP tidak tertukar."
+                );
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .context("Gagal membuat lock file register-ig")?;
+        writeln!(file, "{}", std::process::id())?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 pub async fn run_register(
     endpoint: &str,
     config_path: &str,
@@ -585,7 +1387,12 @@ pub async fn run_register(
         .with_context(|| format!("Format JSON config tidak valid: '{}'", cfg_path.display()))?;
 
     let output_path = Path::new(OUTPUT_PATH);
-    let base_offset = existing_success_count(output_path);
+    let max_existing_username = existing_max_username_number(output_path);
+    let base_offset = if max_existing_username >= cfg.username_number_start {
+        max_existing_username - cfg.username_number_start + 1
+    } else {
+        0
+    };
     let mut plans = build_plans(&cfg, max_override, base_offset)?;
     if plans.is_empty() {
         bail!("Tidak ada akun yang direncanakan (cek gmails / accounts_per_gmail / max_accounts).");
@@ -597,11 +1404,16 @@ pub async fn run_register(
     );
     if dry_run {
         for (i, plan) in plans.iter().enumerate() {
+            let shown_alias = if plan.alias_email.is_empty() {
+                "<simplelogin-random>"
+            } else {
+                plan.alias_email.as_str()
+            };
             println!(
                 "[DRY-RUN {}/{}] email={} | username={} | password={} | nama={} | lahir={}",
                 i + 1,
                 plans.len(),
-                plan.alias_email,
+                shown_alias,
                 plan.username,
                 plan.password,
                 plan.full_name,
@@ -610,6 +1422,8 @@ pub async fn run_register(
         }
         return Ok(());
     }
+
+    let _instance_lock = InstanceLock::acquire()?;
 
     let existing_browser = if use_existing_browser {
         Some(
@@ -631,8 +1445,22 @@ pub async fn run_register(
     let total = plans.len();
     let mut ok_count = 0usize;
     let mut fail_count = 0usize;
+    let mut consecutive_failures = 0usize;
 
     for (i, plan) in plans.iter_mut().enumerate() {
+        if cfg.alias_mode == AliasMode::Simplelogin {
+            let alias = create_simplelogin_alias(&cfg, &format!("ig register {}", plan.username))
+                .await
+                .with_context(|| {
+                    format!(
+                        "Gagal membuat alias SimpleLogin untuk akun {}/{} ({})",
+                        i + 1,
+                        total,
+                        plan.username
+                    )
+                })?;
+            plan.alias_email = alias;
+        }
         let profile_rel = format!("profiles/ig_register/{}", plan.username);
         println!();
         println!(
@@ -642,8 +1470,37 @@ pub async fn run_register(
             plan.alias_email,
             plan.gmail
         );
+        let mut fp_launch: Option<RegisterFingerprint> = None;
+        let mut proxy_launch: Option<String> = None;
         if existing_browser.is_none() {
             println!("[register-ig] Memakai profil Chrome baru: {profile_rel}");
+            let fp = fingerprint_for_plan(&cfg, plan);
+            let valid_proxies: Vec<String> = cfg
+                .proxies
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let proxy = if valid_proxies.is_empty() {
+                None
+            } else {
+                Some(valid_proxies[i % valid_proxies.len()].clone())
+            };
+            println!(
+                "[register-ig] Fingerprint: {}x{} | GPU {} | {}-core | TZ {} | Proxy {}",
+                fp.screen_w,
+                fp.screen_h,
+                fp.webgl_renderer
+                    .split(',')
+                    .nth(1)
+                    .map(|s| s.trim())
+                    .unwrap_or(fp.webgl_vendor),
+                fp.cores,
+                fp.timezone,
+                proxy.as_deref().unwrap_or("direct")
+            );
+            fp_launch = Some(fp);
+            proxy_launch = proxy;
         }
 
         let result: Result<Option<String>> = if let Some(browser) = existing_browser.as_ref() {
@@ -658,12 +1515,21 @@ pub async fn run_register(
                     );
                 }
             }
+            let win_w = fp_launch.as_ref().map(|f| f.window_w).unwrap_or(1366);
+            let win_h = fp_launch.as_ref().map(|f| f.window_h).unwrap_or(900);
+            let proxy_for_launch = proxy_launch.clone();
             let launched = std::fs::create_dir_all(profile_dir)
                 .map_err(anyhow::Error::from)
                 .and_then(|_| std::fs::canonicalize(profile_dir).map_err(anyhow::Error::from))
-                .and_then(|abs| {
+                .and_then(move |abs| {
                     let port = pick_free_local_port()?;
-                    let child = launch_register_chrome(&abs, port)?;
+                    let child = launch_register_chrome(
+                        &abs,
+                        port,
+                        proxy_for_launch.as_deref(),
+                        win_w,
+                        win_h,
+                    )?;
                     Ok((port, child))
                 });
             match launched {
@@ -711,6 +1577,7 @@ pub async fn run_register(
         match result {
             Ok(warning) => {
                 ok_count += 1;
+                consecutive_failures = 0;
                 let record = AccountRecord {
                     created_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
                     status: "success".to_string(),
@@ -756,6 +1623,7 @@ pub async fn run_register(
             }
             Err(err) => {
                 fail_count += 1;
+                consecutive_failures += 1;
                 let note = format!("{err:#}");
                 println!("[register-ig] GAGAL {}: {}", plan.alias_email, note);
                 let record = AccountRecord {
@@ -775,6 +1643,15 @@ pub async fn run_register(
                 if let Some(browser) = existing_browser.as_ref() {
                     dump_failure_artifacts(browser, &plan.alias_email).await;
                 }
+            }
+        }
+        if let Some(limit) = cfg.max_consecutive_failures {
+            if limit > 0 && consecutive_failures >= limit {
+                println!(
+                    "[register-ig] {} kegagalan berturut-turut, menghentikan batch.",
+                    consecutive_failures
+                );
+                break;
             }
         }
         if i + 1 < total {
@@ -885,12 +1762,33 @@ const CHALLENGE_CUES: &[&str] = &[
 const USERNAME_TAKEN_CUES: &[&str] = &[
     "username isn't available",
     "username is not available",
+    "username not available",
+    "username unavailable",
     "that username is taken",
     "this username is already taken",
     "username already taken",
+    "username is already taken",
     "username is already in use",
+    "username has already been taken",
+    "choose another username",
+    "try another username",
+    "pick another username",
     "username taken",
 ];
+
+fn username_taken_in_body(body: &str) -> bool {
+    if match_cue(body, USERNAME_TAKEN_CUES).is_some() {
+        return true;
+    }
+    let has_username_word = body.contains("username");
+    let has_avail_word = body.contains("not available")
+        || body.contains("isn't available")
+        || body.contains("unavailable")
+        || body.contains("already taken")
+        || body.contains("already in use")
+        || body.contains("already be taken");
+    has_username_word && has_avail_word
+}
 
 const EMAIL_IN_USE_CUES: &[&str] = &[
     "email isn't available",
@@ -910,6 +1808,11 @@ const WRONG_CODE_CUES: &[&str] = &[
     "wrong code",
     "invalid code",
     "code doesn't match",
+    "invalid or has expired",
+    "code you entered is invalid",
+    "entered is invalid",
+    "confirmation code is invalid",
+    "make sure you entered your confirmation code correctly",
     "kode yang anda masukkan salah",
     "kode salah",
     "verification code is incorrect",
@@ -961,6 +1864,21 @@ fn find_create_account_button(buttons: &[SnapButton]) -> Option<&SnapButton> {
                 || t == "get started"
                 || t == "daftar"
                 || t == "buat akun baru")
+    })
+}
+
+fn find_resend_button(buttons: &[SnapButton]) -> Option<&SnapButton> {
+    buttons.iter().find(|b| {
+        if b.disabled {
+            return false;
+        }
+        let t = norm_button_text(&b.text);
+        t.contains("didn't get the code")
+            || t.contains("did not get the code")
+            || t.contains("resend")
+            || t.contains("get new code")
+            || t.contains("send again")
+            || t.contains("kirim ulang")
     })
 }
 
@@ -1516,11 +2434,46 @@ async fn dump_failure_artifacts(browser: &Browser, alias: &str) {
     }
 }
 
+async fn ensure_ig_session_saved(browser: &Browser) -> bool {
+    for attempt in 0..10 {
+        if let Ok(value) = browser
+            .cdp
+            .command(
+                "Network.getCookies",
+                json!({ "urls": ["https://www.instagram.com/"] }),
+            )
+            .await
+        {
+            if let Some(cookies) = value.get("cookies").and_then(Value::as_array) {
+                let has_session = cookies.iter().any(|c| {
+                    c.get("name").and_then(Value::as_str) == Some("sessionid")
+                        && c.get("value")
+                            .and_then(Value::as_str)
+                            .map_or(false, |v| !v.is_empty())
+                });
+                if has_session {
+                    println!("[register-ig] Session Instagram tersimpan (sessionid OK).");
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    return true;
+                }
+            }
+        }
+        if attempt == 4 {
+            let _ = browser.navigate("https://www.instagram.com/").await;
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    }
+    println!(
+        "[register-ig] Peringatan: cookie sessionid Instagram belum terlihat sebelum Chrome ditutup."
+    );
+    false
+}
+
 async fn fetch_otp_for_plan(
     plan: &AccountPlan,
-    baseline_uid: u32,
+    baseline_uid: BaselineUids,
     timeout_secs: u64,
-) -> Result<String> {
+) -> Result<OtpOutcome> {
     let email = plan.gmail.clone();
     let app_password = plan.app_password.clone();
     let alias = plan.alias_email.clone();
@@ -1544,21 +2497,31 @@ async fn register_one(
 ) -> Result<Option<String>> {
     crate::batch_orchestrator::win_zorder::bring_endpoint_to_front(endpoint).await;
     let _ = browser.bring_to_front().await;
-    let baseline_uid = {
-        let email = plan.gmail.clone();
-        let app_password = plan.app_password.clone();
-        tokio::time::timeout(
-            Duration::from_secs(45),
-            spawn_blocking(move || imap_max_uid(&email, &app_password)),
-        )
-        .await
-        .map_err(|_| anyhow!("Cek koneksi IMAP timeout"))?
-        .map_err(|e| anyhow!("Task IMAP gagal: {e}"))??
+    let _fp = apply_fingerprint(browser, cfg, plan).await;
+    let baseline_uid = if cfg.alias_mode == AliasMode::Akunlama {
+        println!(
+            "[register-ig] OTP via akunlama.com API untuk {}",
+            plan.alias_email
+        );
+        BaselineUids::default()
+    } else {
+        let baseline = {
+            let email = plan.gmail.clone();
+            let app_password = plan.app_password.clone();
+            tokio::time::timeout(
+                Duration::from_secs(45),
+                spawn_blocking(move || imap_max_uid(&email, &app_password)),
+            )
+            .await
+            .map_err(|_| anyhow!("Cek koneksi IMAP timeout"))?
+            .map_err(|e| anyhow!("Task IMAP gagal: {e}"))??
+        };
+        println!(
+            "[register-ig] IMAP OK untuk {} (UID baseline INBOX={}, Spam={})",
+            plan.gmail, baseline.inbox, baseline.spam
+        );
+        baseline
     };
-    println!(
-        "[register-ig] IMAP OK untuk {} (UID baseline: {})",
-        plan.gmail, baseline_uid
-    );
 
     let _ = browser
         .cdp
@@ -1576,10 +2539,15 @@ async fn register_one(
         .await
         .context("Gagal membuka halaman signup Instagram")?;
     tokio::time::sleep(Duration::from_millis(rand_range(2200, 4200))).await;
+    human_warmup(browser).await;
 
     let started = Instant::now();
     let max_duration = Duration::from_secs(420);
+    let mut imap_baseline = baseline_uid;
+    let mut akunlama_seen: HashSet<String> = HashSet::new();
     let mut otp_code: Option<String> = None;
+    let mut otp_retries = 0u32;
+    let mut ignore_wrong_code_until: Option<Instant> = None;
     let mut code_submitted_at: Option<Instant> = None;
     let mut last_submit_click: Option<Instant> = None;
     let mut last_create_click: Option<Instant> = None;
@@ -1592,6 +2560,7 @@ async fn register_one(
     let mut username_regen_count = 0u32;
     let mut alias_regen_at: Option<Instant> = None;
     let mut alias_regen_count = 0u32;
+    let mut field_fill_errors = 0u32;
     let mut birthday_fail_count = 0u32;
     let mut birthday_ready = false;
     let mut clean_after_code = 0u32;
@@ -1682,6 +2651,7 @@ async fn register_one(
                 || body.contains("confirm you're human")
                 || body.contains("confirm you are human"))
         {
+            ensure_ig_session_saved(browser).await;
             return Ok(Some(
                 "Akun berhasil dibuat, tetapi Instagram meminta verifikasi manual ('Confirm you're human'). Selesaikan verifikasi saat mau memakai akun ini."
                     .to_string(),
@@ -1691,26 +2661,42 @@ async fn register_one(
             bail!("Terdeteksi challenge/verifikasi manual ({cue}).");
         }
         if let Some(cue) = match_cue(&body, WRONG_CODE_CUES) {
-            bail!("Kode OTP ditolak Instagram ({cue}).");
+            let can_react = ignore_wrong_code_until.map_or(true, |t| Instant::now() >= t);
+            if can_react && code_submitted_at.is_some() && otp_code.is_some() {
+                if otp_retries < 2 {
+                    otp_retries += 1;
+                    println!(
+                        "[register-ig] Kode OTP ditolak ({cue}); mencoba kirim ulang & ambil kode terbaru (percobaan {}/2)...",
+                        otp_retries
+                    );
+                    if let Some(resend) = find_resend_button(&snap.buttons) {
+                        let _ = click_button(browser, resend).await;
+                        println!("[register-ig] Menekan tombol kirim ulang kode OTP.");
+                        tokio::time::sleep(Duration::from_millis(rand_range(1200, 2000))).await;
+                    }
+                    otp_code = None;
+                    code_submitted_at = None;
+                    ignore_wrong_code_until = Some(Instant::now() + Duration::from_secs(5));
+                    last_progress = Instant::now();
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    continue;
+                }
+                bail!("Kode OTP ditolak Instagram ({cue}).");
+            }
         }
 
-        let username_taken = match_cue(&body, USERNAME_TAKEN_CUES).is_some();
+        let username_taken = username_taken_in_body(&body);
         if username_taken
             && snap.fields.username.is_some()
             && cooldown_ok(username_regen_at, Duration::from_secs(5))
         {
-            if username_regen_count >= 4 {
-                bail!("Username terus dianggap tidak tersedia setelah 4 percobaan.");
+            if username_regen_count >= 8 {
+                bail!("Username terus dianggap tidak tersedia setelah 8 percobaan.");
             }
             username_regen_count += 1;
             username_regen_at = Some(Instant::now());
             plan.username_number += 1;
-            plan.username = generate_username(
-                cfg.username_prefix.as_deref(),
-                &plan.full_name,
-                plan.username_number,
-                cfg.username_number_pad,
-            );
+            plan.username = username_for_number(cfg, &plan.full_name, plan.username_number);
             println!(
                 "[register-ig] Username bentrok, mencoba username baru: {}",
                 plan.username
@@ -1729,7 +2715,42 @@ async fn register_one(
             }
             alias_regen_count += 1;
             alias_regen_at = Some(Instant::now());
-            plan.alias_email = generate_alias(&plan.gmail, &cfg.alias_prefix);
+            plan.alias_number += 1;
+            plan.alias_email = if cfg.alias_mode == AliasMode::List {
+                let list = valid_alias_list(cfg);
+                if list.is_empty() {
+                    plan.alias_email.clone()
+                } else {
+                    let pos = list
+                        .iter()
+                        .position(|a| a.eq_ignore_ascii_case(&plan.alias_email))
+                        .unwrap_or(usize::MAX);
+                    let next_idx = if pos == usize::MAX {
+                        0
+                    } else {
+                        (pos + 1) % list.len()
+                    };
+                    list[next_idx].clone()
+                }
+            } else if cfg.alias_mode == AliasMode::Simplelogin {
+                create_simplelogin_alias(cfg, &format!("ig register {}", plan.username)).await?
+            } else if let Some(ref base) = plan.alias_base {
+                build_named_alias(
+                    &plan.gmail,
+                    cfg.alias_mode,
+                    &cfg.alias_domains,
+                    base,
+                    plan.alias_number,
+                    cfg.alias_number_pad,
+                )
+            } else {
+                generate_alias(
+                    &plan.gmail,
+                    &cfg.alias_prefix,
+                    cfg.alias_mode,
+                    &cfg.alias_domains,
+                )
+            };
             println!(
                 "[register-ig] Email bentrok, mencoba alias baru: {}",
                 plan.alias_email
@@ -1766,18 +2787,21 @@ async fn register_one(
                 && !url_lower.contains("confirm_email");
             if url_lower.contains("/accounts/suspended") || url_lower.contains("/challenge") {
                 if code_submitted_at.is_some() {
+                    ensure_ig_session_saved(browser).await;
                     return Ok(Some(
                         "Akun berhasil dibuat, tetapi Instagram meminta verifikasi manual. Selesaikan verifikasi saat mau memakai akun ini."
                             .to_string(),
                     ));
                 }
             } else if cue.is_some() || (code_submitted_at.is_some() && left_signup_url) {
+                ensure_ig_session_saved(browser).await;
                 return Ok(None);
             }
             if let Some(submitted) = code_submitted_at {
                 if submitted.elapsed() > Duration::from_secs(2) {
                     clean_after_code += 1;
                     if clean_after_code >= 4 {
+                        ensure_ig_session_saved(browser).await;
                         return Ok(None);
                     }
                 }
@@ -1824,14 +2848,40 @@ async fn register_one(
                     "[register-ig] Menunggu email OTP Instagram untuk {} (maks {} detik)...",
                     plan.alias_email, cfg.otp_timeout_secs
                 );
-                let code = fetch_otp_for_plan(plan, baseline_uid, cfg.otp_timeout_secs)
+                let effective_timeout = if otp_retries > 0 {
+                    cfg.otp_timeout_secs.min(60)
+                } else {
+                    cfg.otp_timeout_secs
+                };
+                if cfg.alias_mode == AliasMode::Akunlama {
+                    let (code, key) = fetch_akunlama_otp(
+                        &plan.alias_email,
+                        Duration::from_secs(effective_timeout),
+                        &akunlama_seen,
+                    )
                     .await
-                    .with_context(|| format!("Gagal mengambil OTP untuk {}", plan.alias_email))?;
-                println!(
-                    "[register-ig] OTP diterima untuk {}: {}",
-                    plan.alias_email, code
-                );
-                otp_code = Some(code);
+                    .with_context(|| {
+                        format!("Gagal mengambil OTP untuk {}", plan.alias_email)
+                    })?;
+                    akunlama_seen.insert(key);
+                    println!(
+                        "[register-ig] OTP diterima untuk {}: {}",
+                        plan.alias_email, code
+                    );
+                    otp_code = Some(code);
+                } else {
+                    let outcome = fetch_otp_for_plan(plan, imap_baseline, effective_timeout)
+                        .await
+                        .with_context(|| {
+                            format!("Gagal mengambil OTP untuk {}", plan.alias_email)
+                        })?;
+                    imap_baseline = outcome.baseline;
+                    println!(
+                        "[register-ig] OTP diterima untuk {}: {}",
+                        plan.alias_email, outcome.code
+                    );
+                    otp_code = Some(outcome.code);
+                }
                 last_progress = Instant::now();
             }
             let code_value = otp_code.clone().unwrap_or_default();
@@ -1906,6 +2956,17 @@ async fn register_one(
         }
 
         if any_form_fields {
+            if snap
+                .fields
+                .password
+                .as_ref()
+                .map_or(false, |r| r.value.trim().is_empty())
+                && last_submit_click.map_or(false, |t| t.elapsed() < Duration::from_secs(12))
+            {
+                last_progress = Instant::now();
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                continue;
+            }
             let candidates: [(&str, Option<&FieldRect>, &str); 4] = [
                 ("email", snap.fields.email.as_ref(), plan.alias_email.as_str()),
                 ("fullName", snap.fields.full_name.as_ref(), plan.full_name.as_str()),
@@ -1916,12 +2977,26 @@ async fn register_one(
             for (name, rect_opt, desired) in candidates {
                 if let Some(rect) = rect_opt {
                     if rect.value.trim() != desired {
-                        fill_field(browser, name, desired)
-                            .await
-                            .with_context(|| format!("Gagal mengisi field {name}"))?;
-                        println!("[register-ig] Field {name} diisi.");
-                        last_progress = Instant::now();
-                        tokio::time::sleep(Duration::from_millis(rand_range(450, 900))).await;
+                        match fill_field(browser, name, desired).await {
+                            Ok(()) => {
+                                field_fill_errors = 0;
+                                println!("[register-ig] Field {name} diisi.");
+                                last_progress = Instant::now();
+                                tokio::time::sleep(Duration::from_millis(rand_range(450, 900)))
+                                    .await;
+                            }
+                            Err(e) => {
+                                field_fill_errors += 1;
+                                println!(
+                                    "[register-ig] Isi field {name} gagal sementara ({e:#}), ulangi..."
+                                );
+                                if field_fill_errors >= 4 {
+                                    return Err(anyhow!("Gagal mengisi field {name}: {e:#}"));
+                                }
+                                last_progress = Instant::now();
+                                tokio::time::sleep(Duration::from_millis(350)).await;
+                            }
+                        }
                         acted = true;
                         break;
                     }
@@ -2018,58 +3093,99 @@ fn imap_login(email: &str, app_password: &str) -> Result<ImapSession> {
     Ok(session)
 }
 
-fn imap_max_uid(email: &str, app_password: &str) -> Result<u32> {
-    let mut session = imap_login(email, app_password)?;
+#[derive(Debug, Clone, Copy, Default)]
+struct BaselineUids {
+    inbox: u32,
+    spam: u32,
+}
+
+struct OtpOutcome {
+    code: String,
+    baseline: BaselineUids,
+}
+
+const SPAM_MAILBOX: &str = "[Gmail]/Spam";
+
+fn imap_mailbox_max_uid(session: &mut ImapSession, mailbox: &str) -> Result<u32> {
     session
-        .select("INBOX")
-        .context("Gagal membuka INBOX via IMAP")?;
+        .select(mailbox)
+        .with_context(|| format!("Gagal membuka mailbox {mailbox} via IMAP"))?;
     let uids = session
         .uid_search("ALL")
-        .context("Gagal mencari UID di INBOX")?;
-    let max_uid = uids.into_iter().max().unwrap_or(0);
+        .with_context(|| format!("Gagal mencari UID di {mailbox}"))?;
+    Ok(uids.into_iter().max().unwrap_or(0))
+}
+
+fn imap_max_uid(email: &str, app_password: &str) -> Result<BaselineUids> {
+    let mut session = imap_login(email, app_password)?;
+    let inbox = imap_mailbox_max_uid(&mut session, "INBOX")?;
+    let spam = imap_mailbox_max_uid(&mut session, SPAM_MAILBOX).unwrap_or(0);
     let _ = session.logout();
-    Ok(max_uid)
+    Ok(BaselineUids { inbox, spam })
 }
 
 fn wait_for_otp(
     email: &str,
     app_password: &str,
-    baseline_uid: u32,
+    baseline: BaselineUids,
     alias: &str,
     timeout: Duration,
-) -> Result<String> {
+) -> Result<OtpOutcome> {
     let deadline = Instant::now() + timeout;
     let mut session = imap_login(email, app_password)?;
-    let _ = session.select("INBOX");
-    let mut seen: HashSet<u32> = HashSet::new();
+    let mut seen: HashSet<(u8, u32)> = HashSet::new();
+    let mailboxes: [(&str, u8, u32); 2] = [
+        ("INBOX", 0, baseline.inbox),
+        (SPAM_MAILBOX, 1, baseline.spam),
+    ];
 
     loop {
-        let query = format!("UID {}:*", baseline_uid.saturating_add(1));
-        match session.uid_search(&query) {
-            Ok(uids) => {
-                let mut new_uids: Vec<u32> = uids
-                    .into_iter()
-                    .filter(|uid| *uid > baseline_uid && !seen.contains(uid))
-                    .collect();
-                new_uids.sort_unstable();
-                for uid in new_uids {
-                    seen.insert(uid);
-                    if let Ok(messages) = session.uid_fetch(uid.to_string(), "(BODY.PEEK[])") {
-                        for msg in &messages {
-                            if let Some(body) = msg.body() {
-                                if let Some(code) = extract_otp_from_raw(body, alias) {
-                                    let _ = session.logout();
-                                    return Ok(code);
+        for (mailbox, box_id, base_uid) in mailboxes {
+            if session.select(mailbox).is_err() {
+                match imap_login(email, app_password) {
+                    Ok(mut fresh) => {
+                        let _ = fresh.select(mailbox);
+                        session = fresh;
+                    }
+                    Err(_) => continue,
+                }
+            }
+            let query = format!("UID {}:*", base_uid.saturating_add(1));
+            match session.uid_search(&query) {
+                Ok(uids) => {
+                    let mut new_uids: Vec<u32> = uids
+                        .into_iter()
+                        .filter(|uid| *uid > base_uid && !seen.contains(&(box_id, *uid)))
+                        .collect();
+                    new_uids.sort_unstable_by(|a, b| b.cmp(a));
+                    for uid in new_uids {
+                        seen.insert((box_id, uid));
+                        if let Ok(messages) = session.uid_fetch(uid.to_string(), "(BODY.PEEK[])") {
+                            for msg in &messages {
+                                if let Some(body) = msg.body() {
+                                    if let Some(code) = extract_otp_from_raw(body, alias) {
+                                        let mut next_baseline = baseline;
+                                        if box_id == 0 {
+                                            next_baseline.inbox = uid;
+                                        } else {
+                                            next_baseline.spam = uid;
+                                        }
+                                        let _ = session.logout();
+                                        return Ok(OtpOutcome {
+                                            code,
+                                            baseline: next_baseline,
+                                        });
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-            Err(_) => {
-                if let Ok(mut fresh) = imap_login(email, app_password) {
-                    let _ = fresh.select("INBOX");
-                    session = fresh;
+                Err(_) => {
+                    if let Ok(mut fresh) = imap_login(email, app_password) {
+                        let _ = fresh.select(mailbox);
+                        session = fresh;
+                    }
                 }
             }
         }
@@ -2077,7 +3193,7 @@ fn wait_for_otp(
         if Instant::now() >= deadline {
             let _ = session.logout();
             bail!(
-                "OTP tidak ditemukan dalam {} detik untuk {alias}. Pastikan email masuk dan app password benar.",
+                "OTP tidak ditemukan dalam {} detik untuk {alias}. Pastikan email masuk (Inbox/Spam) dan app password benar.",
                 timeout.as_secs()
             );
         }
@@ -2096,9 +3212,17 @@ fn extract_otp_from_raw(raw: &[u8], alias: &str) -> Option<String> {
         let value = header.get_value();
         if key.eq_ignore_ascii_case("from") {
             from = value;
+        } else if key.eq_ignore_ascii_case("x-simplelogin-original-from") {
+            from.push_str(&value);
+            from.push(' ');
         } else if key.eq_ignore_ascii_case("to")
+            || key.eq_ignore_ascii_case("cc")
             || key.eq_ignore_ascii_case("delivered-to")
             || key.eq_ignore_ascii_case("x-original-to")
+            || key.eq_ignore_ascii_case("x-forwarded-to")
+            || key.eq_ignore_ascii_case("envelope-to")
+            || key.eq_ignore_ascii_case("x-envelope-to")
+            || key.eq_ignore_ascii_case("resent-to")
         {
             to.push_str(&value);
             to.push(' ');
@@ -2106,14 +3230,9 @@ fn extract_otp_from_raw(raw: &[u8], alias: &str) -> Option<String> {
             subject = value;
         }
     }
-    if !from.to_lowercase().contains("instagram") {
-        return None;
-    }
     let alias_lower = alias.to_lowercase();
     let to_lower = to.to_lowercase();
-    let alias_local = alias_lower.split('@').next().unwrap_or(&alias_lower);
-    let alias_in_to = to_lower.contains(alias_local);
-    if to_lower.contains('@') && !alias_in_to && to_lower.contains('+') {
+    if !to_lower.contains(&alias_lower) {
         return None;
     }
 
@@ -2121,6 +3240,16 @@ fn extract_otp_from_raw(raw: &[u8], alias: &str) -> Option<String> {
     text.push_str(&subject);
     text.push('\n');
     collect_mail_text(&mail, &mut text);
+    let from_lower = from.to_lowercase();
+    let text_lower = text.to_lowercase();
+    let sender_ok = from_lower.contains("instagram")
+        || ((from_lower.contains("simplelogin")
+            || from_lower.contains("mask.me")
+            || from_lower.contains("adguard"))
+            && text_lower.contains("instagram"));
+    if !sender_ok {
+        return None;
+    }
     extract_otp_code(&text)
 }
 
@@ -2217,20 +3346,46 @@ mod tests {
 
     #[test]
     fn alias_uses_plus_tag_and_keeps_domain() {
-        let alias = generate_alias("budi.santoso@gmail.com", "ig");
+        let alias = generate_alias("budi.santoso@gmail.com", "ig", AliasMode::Plus, &[]);
         let (local, domain) = alias.split_once('@').unwrap();
         assert_eq!(domain, "gmail.com");
         assert!(local.starts_with("budi.santoso+ig"));
         assert_eq!(local.len(), "budi.santoso+ig".len() + 6);
-        assert_ne!(alias, generate_alias("budi.santoso@gmail.com", "ig"));
+        assert_ne!(
+            alias,
+            generate_alias("budi.santoso@gmail.com", "ig", AliasMode::Plus, &[])
+        );
     }
 
     #[test]
     fn alias_strips_existing_plus_tag() {
-        let alias = generate_alias("budi+old@gmail.com", "ig");
+        let alias = generate_alias("budi+old@gmail.com", "ig", AliasMode::Plus, &[]);
         let local = alias.split('@').next().unwrap();
         assert!(local.starts_with("budi+ig"));
         assert_eq!(local.matches('+').count(), 1);
+    }
+
+    #[test]
+    fn alias_dot_mode_inserts_dots_without_plus() {
+        let alias = generate_alias("budisantoso@gmail.com", "ig", AliasMode::Dot, &[]);
+        let (local, domain) = alias.split_once('@').unwrap();
+        assert_eq!(domain, "gmail.com");
+        assert!(!local.contains('+'));
+        assert!(local.contains('.'));
+        assert_eq!(local.replace('.', ""), "budisantoso");
+    }
+
+    #[test]
+    fn alias_domain_mode_uses_catch_all_domain() {
+        let domains = vec!["mail.contoh.id".to_string()];
+        let alias = generate_alias("budi@gmail.com", "ig", AliasMode::Domain, &domains);
+        let (local, domain) = alias.split_once('@').unwrap();
+        assert_eq!(domain, "mail.contoh.id");
+        assert!(local.starts_with("ig"));
+        assert_eq!(local.len(), "ig".len() + 8);
+        let fallback = generate_alias("budi@gmail.com", "ig", AliasMode::Domain, &[]);
+        assert!(fallback.ends_with("@gmail.com"));
+        assert!(fallback.contains('+'));
     }
 
     #[test]
@@ -2307,6 +3462,84 @@ mod tests {
     }
 
     #[test]
+    fn forwarded_domain_email_must_match_exact_alias() {
+        let raw = b"From: Instagram <security@mail.instagram.com>\r\nTo: igabc12345@mdrnid.my.id\r\nDelivered-To: user@gmail.com\r\nSubject: 350331 is your Instagram code\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body><p>Your confirmation code is 350331</p></body></html>\r\n";
+        assert_eq!(
+            extract_otp_from_raw(raw, "igabc12345@mdrnid.my.id"),
+            Some("350331".to_string())
+        );
+        assert_eq!(
+            extract_otp_from_raw(raw, "igother999@mdrnid.my.id"),
+            None
+        );
+    }
+
+    #[test]
+    fn named_alias_uses_base_names_and_rotates_every_five() {
+        let cfg = RegisterConfig {
+            gmails: vec![GmailCredential {
+                email: "grimreaperhunk420@gmail.com".to_string(),
+                app_password: "abcd efgh ijkl mnop".to_string(),
+            }],
+            base_password: "Aryafahar499".to_string(),
+            alias_prefix: "ig".to_string(),
+            alias_mode: AliasMode::Plus,
+            alias_domains: Vec::new(),
+            alias_base_names: vec!["hunkres".to_string(), "hunkgans".to_string()],
+            alias_name_every: 5,
+            alias_number_pad: 2,
+            max_consecutive_failures: None,
+            timezones: Vec::new(),
+            locale: None,
+            proxies: Vec::new(),
+            simplelogin_api_key: None,
+            alias_list: Vec::new(),
+            username_prefix: Some("hunk_res".to_string()),
+            username_base_names: vec!["hunk_res".to_string(), "hunk_gans".to_string()],
+            username_name_every: 5,
+            username_number_start: 1,
+            username_number_pad: 2,
+            accounts_per_gmail: 1,
+            max_accounts: None,
+            password_number_start: 1,
+            names: vec!["Budi Santoso".to_string()],
+            birthday: None,
+            delay_min_secs: 0,
+            delay_max_secs: 0,
+            otp_timeout_secs: 10,
+            local_sheet: LocalSheetConfig::default(),
+        };
+        let plans = build_plans(&cfg, Some(7), 0).unwrap();
+        assert_eq!(plans[0].alias_email, "grimreaperhunk420+hunkres01@gmail.com");
+        assert_eq!(plans[4].alias_email, "grimreaperhunk420+hunkres05@gmail.com");
+        assert_eq!(plans[5].alias_email, "grimreaperhunk420+hunkgans06@gmail.com");
+        assert_eq!(plans[6].alias_email, "grimreaperhunk420+hunkgans07@gmail.com");
+        assert_eq!(plans[0].username, "hunk_res01");
+        assert_eq!(plans[5].username, "hunk_gans06");
+    }
+
+    #[test]
+    fn username_unavailable_text_is_detected_but_email_error_is_not() {
+        let body = "the username hunk_res20 is not available. try another one.";
+        assert!(username_taken_in_body(body));
+        let email_err = "this email is not available. try another one.";
+        assert!(!username_taken_in_body(email_err));
+    }
+
+    #[test]
+    fn forwarded_simplelogin_email_is_accepted_when_sender_is_rewritten() {
+        let raw = b"From: \"Instagram at mail.instagram.com\" <abc_reverse@simplelogin.co>\r\nTo: tray_quirk778@simplelogin.com\r\nDelivered-To: user@gmail.com\r\nSubject: 482913 is your Instagram code\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nYour confirmation code is 482913.\r\n";
+        assert_eq!(
+            extract_otp_from_raw(raw, "tray_quirk778@simplelogin.com"),
+            Some("482913".to_string())
+        );
+        assert_eq!(
+            extract_otp_from_raw(raw, "other_alias@simplelogin.com"),
+            None
+        );
+    }
+
+    #[test]
     fn html_email_strips_style_and_tags() {
         let raw = b"From: Instagram <security@mail.instagram.com>\r\nTo: a+igx@gmail.com\r\nSubject: Code\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><head><style>.c{color:#000000}</style></head><body><p>Your confirmation code is <b>654321</b></p></body></html>\r\n";
         assert_eq!(
@@ -2324,7 +3557,20 @@ mod tests {
             }],
             base_password: "Rahasia".to_string(),
             alias_prefix: "ig".to_string(),
+            alias_mode: AliasMode::Plus,
+            alias_domains: Vec::new(),
+            alias_base_names: Vec::new(),
+            alias_name_every: 5,
+            alias_number_pad: 2,
+            max_consecutive_failures: None,
+            timezones: Vec::new(),
+            locale: None,
+            proxies: Vec::new(),
+            simplelogin_api_key: None,
+            alias_list: Vec::new(),
             username_prefix: Some("hunk_res".to_string()),
+            username_base_names: Vec::new(),
+            username_name_every: 5,
             username_number_start: 2,
             username_number_pad: 2,
             accounts_per_gmail: 3,
@@ -2355,7 +3601,20 @@ mod tests {
             }],
             base_password: "Aryafahar499".to_string(),
             alias_prefix: "ig".to_string(),
+            alias_mode: AliasMode::Plus,
+            alias_domains: Vec::new(),
+            alias_base_names: Vec::new(),
+            alias_name_every: 5,
+            alias_number_pad: 2,
+            max_consecutive_failures: None,
+            timezones: Vec::new(),
+            locale: None,
+            proxies: Vec::new(),
+            simplelogin_api_key: None,
+            alias_list: Vec::new(),
             username_prefix: Some("hunk_res".to_string()),
+            username_base_names: Vec::new(),
+            username_name_every: 5,
             username_number_start: 2,
             username_number_pad: 2,
             accounts_per_gmail: 2,
