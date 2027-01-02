@@ -2400,15 +2400,8 @@ pub const IG_HEALTH_CHECK_JS: &str = r#"
     );
 
     const matchesSoftRestriction = (t) => (
-        t.includes('try again later') ||
-        t.includes('coba lagi nanti') ||
-        t.includes('we restrict certain activity') ||
-        t.includes('kami membatasi aktivitas') ||
-        t.includes('we limit how often') ||
-        t.includes('kami membatasi seberapa sering') ||
-        t.includes('let us know if you think we made a mistake') ||
-        t.includes('automated behavior') ||
-        t.includes('perilaku otomatis')
+        t.includes('we limit how often you can do certain things') ||
+        t.includes('kami membatasi seberapa sering anda dapat melakukan hal tertentu')
     );
 
     // 4. Inspect visible dialog / alert overlays FIRST (check human verification before suspended)
@@ -2436,9 +2429,7 @@ pub const IG_HEALTH_CHECK_JS: &str = r#"
 
     if (
         bodyText.includes('we limit how often you can do certain things') ||
-        bodyText.includes('we restrict certain activity') ||
-        bodyText.includes('kami membatasi seberapa sering') ||
-        bodyText.includes('kami membatasi aktivitas')
+        bodyText.includes('kami membatasi seberapa sering anda dapat melakukan hal tertentu')
     ) {
         return { state: 'action_restricted', detail: bodyText.slice(0, 160) };
     }
@@ -2833,9 +2824,7 @@ mod tests {
     #[test]
     fn health_js_covers_try_again_later_restriction_dialog() {
         assert!(IG_HEALTH_CHECK_JS.contains("._a9-v"));
-        assert!(IG_HEALTH_CHECK_JS.contains("try again later"));
-        assert!(IG_HEALTH_CHECK_JS.contains("we restrict certain activity"));
-        assert!(IG_HEALTH_CHECK_JS.contains("we limit how often"));
+        assert!(IG_HEALTH_CHECK_JS.contains("we limit how often you can do certain things"));
         assert!(IG_HEALTH_CHECK_JS.contains("action_restricted"));
         assert!(IG_HEALTH_CHECK_JS.contains("restrictionToastNodes"));
         assert!(!IG_HEALTH_CHECK_JS.contains("something went wrong"));

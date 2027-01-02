@@ -1553,6 +1553,9 @@ pub async fn run_register(
                                 let _ = browser.block_video_urls().await;
                                 let res =
                                     register_one(&browser, &managed_endpoint, &cfg, plan).await;
+                                if res.is_ok() {
+                                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                                }
                                 if let Err(_) = res {
                                     dump_failure_artifacts(&browser, &plan.alias_email).await;
                                 }
@@ -1592,13 +1595,19 @@ pub async fn run_register(
                 if let Err(e) = append_record(output_path, &record) {
                     println!("[register-ig] Gagal menulis log kredensial: {e}");
                 }
+                let status_label = if warning.is_some() {
+                    "CHECKPOINT (perlu verifikasi)"
+                } else {
+                    "AKTIF"
+                };
                 println!(
-                    "[register-ig] BERHASIL: email={} | username={} | password={} | nama={} | lahir={}",
+                    "[register-ig] BERHASIL: email={} | username={} | password={} | nama={} | lahir={} | status={}",
                     plan.alias_email,
                     plan.username,
                     plan.password,
                     plan.full_name,
-                    plan.birthday.display()
+                    plan.birthday.display(),
+                    status_label
                 );
                 let (sheet_status, sheet_note) = match warning.as_deref() {
                     Some(w) => {
@@ -2434,29 +2443,33 @@ async fn dump_failure_artifacts(browser: &Browser, alias: &str) {
     }
 }
 
+async fn has_sessionid_cookie(browser: &Browser) -> bool {
+    if let Ok(value) = browser
+        .cdp
+        .command(
+            "Network.getCookies",
+            json!({ "urls": ["https://www.instagram.com/"] }),
+        )
+        .await
+    {
+        if let Some(cookies) = value.get("cookies").and_then(Value::as_array) {
+            return cookies.iter().any(|c| {
+                c.get("name").and_then(Value::as_str) == Some("sessionid")
+                    && c.get("value")
+                        .and_then(Value::as_str)
+                        .map_or(false, |v| !v.is_empty())
+            });
+        }
+    }
+    false
+}
+
 async fn ensure_ig_session_saved(browser: &Browser) -> bool {
     for attempt in 0..10 {
-        if let Ok(value) = browser
-            .cdp
-            .command(
-                "Network.getCookies",
-                json!({ "urls": ["https://www.instagram.com/"] }),
-            )
-            .await
-        {
-            if let Some(cookies) = value.get("cookies").and_then(Value::as_array) {
-                let has_session = cookies.iter().any(|c| {
-                    c.get("name").and_then(Value::as_str) == Some("sessionid")
-                        && c.get("value")
-                            .and_then(Value::as_str)
-                            .map_or(false, |v| !v.is_empty())
-                });
-                if has_session {
-                    println!("[register-ig] Session Instagram tersimpan (sessionid OK).");
-                    tokio::time::sleep(Duration::from_millis(600)).await;
-                    return true;
-                }
-            }
+        if has_sessionid_cookie(browser).await {
+            println!("[register-ig] Session Instagram tersimpan (sessionid OK).");
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            return true;
         }
         if attempt == 4 {
             let _ = browser.navigate("https://www.instagram.com/").await;
@@ -2467,6 +2480,76 @@ async fn ensure_ig_session_saved(browser: &Browser) -> bool {
         "[register-ig] Peringatan: cookie sessionid Instagram belum terlihat sebelum Chrome ditutup."
     );
     false
+}
+
+async fn wait_logged_in_or_checkpoint(browser: &Browser) -> Result<Option<String>> {
+    let started_wait = Instant::now();
+    let deadline = started_wait + Duration::from_secs(35);
+    let mut navigated_once = false;
+    loop {
+        if let Ok(snap) = snapshot(browser).await {
+            let url_lower = snap.url.to_lowercase();
+            let body_lower = snap.body.to_lowercase();
+            let is_challenge = url_lower.contains("/accounts/suspended")
+                || url_lower.contains("/challenge")
+                || body_lower.contains("confirm you're human")
+                || body_lower.contains("confirm you are human")
+                || body_lower.contains("verify you are human")
+                || match_cue(&body_lower, CHALLENGE_CUES).is_some();
+            if is_challenge {
+                let _ = ensure_ig_session_saved(browser).await;
+                println!("[register-ig] Status akun: CHECKPOINT (perlu verifikasi manual).");
+                return Ok(Some(
+                    "Akun berhasil dibuat, tetapi Instagram meminta verifikasi manual ('Confirm you're human'). Selesaikan verifikasi saat mau memakai akun ini."
+                        .to_string(),
+                ));
+            }
+            let is_login_page = url_lower.contains("/accounts/login")
+                || body_lower.contains("forgot password")
+                || body_lower.contains("log into instagram")
+                || (body_lower.contains("mobile number, username or email")
+                    && body_lower.contains("password"));
+            let is_signup_page = url_lower.contains("emailsignup")
+                || url_lower.contains("/accounts/signup")
+                || body_lower.contains("get started on instagram")
+                || body_lower.contains("enter the confirmation code");
+            let has_session = has_sessionid_cookie(browser).await;
+            if has_session && !is_login_page && !is_signup_page {
+                if !navigated_once {
+                    navigated_once = true;
+                    let _ = browser.navigate("https://www.instagram.com/").await;
+                    tokio::time::sleep(Duration::from_millis(1800)).await;
+                    continue;
+                }
+                let _ = ensure_ig_session_saved(browser).await;
+                println!("[register-ig] Status akun: AKTIF (login tersimpan di profil Chrome).");
+                return Ok(None);
+            }
+            if !navigated_once
+                && started_wait.elapsed() > Duration::from_secs(8)
+                && !is_login_page
+            {
+                navigated_once = true;
+                let _ = browser.navigate("https://www.instagram.com/").await;
+                tokio::time::sleep(Duration::from_millis(1800)).await;
+                continue;
+            }
+        }
+        if Instant::now() >= deadline {
+            if ensure_ig_session_saved(browser).await {
+                println!("[register-ig] Status akun: AKTIF (sessionid tersimpan).");
+                return Ok(None);
+            }
+            println!(
+                "[register-ig] Status akun: login belum terkonfirmasi (sessionid tidak ditemukan)."
+            );
+            return Ok(Some(
+                "Akun dibuat tetapi sesi login belum terkonfirmasi; login manual diperlukan (gunakan 'Try another way' → email)."
+                    .to_string(),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(700)).await;
+    }
 }
 
 async fn fetch_otp_for_plan(
@@ -2651,11 +2734,7 @@ async fn register_one(
                 || body.contains("confirm you're human")
                 || body.contains("confirm you are human"))
         {
-            ensure_ig_session_saved(browser).await;
-            return Ok(Some(
-                "Akun berhasil dibuat, tetapi Instagram meminta verifikasi manual ('Confirm you're human'). Selesaikan verifikasi saat mau memakai akun ini."
-                    .to_string(),
-            ));
+            return wait_logged_in_or_checkpoint(browser).await;
         }
         if let Some(cue) = match_cue(&body, CHALLENGE_CUES) {
             bail!("Terdeteksi challenge/verifikasi manual ({cue}).");
@@ -2787,22 +2866,16 @@ async fn register_one(
                 && !url_lower.contains("confirm_email");
             if url_lower.contains("/accounts/suspended") || url_lower.contains("/challenge") {
                 if code_submitted_at.is_some() {
-                    ensure_ig_session_saved(browser).await;
-                    return Ok(Some(
-                        "Akun berhasil dibuat, tetapi Instagram meminta verifikasi manual. Selesaikan verifikasi saat mau memakai akun ini."
-                            .to_string(),
-                    ));
+                    return wait_logged_in_or_checkpoint(browser).await;
                 }
             } else if cue.is_some() || (code_submitted_at.is_some() && left_signup_url) {
-                ensure_ig_session_saved(browser).await;
-                return Ok(None);
+                return wait_logged_in_or_checkpoint(browser).await;
             }
             if let Some(submitted) = code_submitted_at {
                 if submitted.elapsed() > Duration::from_secs(2) {
                     clean_after_code += 1;
                     if clean_after_code >= 4 {
-                        ensure_ig_session_saved(browser).await;
-                        return Ok(None);
+                        return wait_logged_in_or_checkpoint(browser).await;
                     }
                 }
             }
