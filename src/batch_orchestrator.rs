@@ -1044,11 +1044,7 @@ pub async fn run_batch_system(
     };
 
     let mut current_cycle = 1;
-    let mut paused_in_session: std::collections::HashSet<usize> = initial_alerts
-        .iter()
-        .filter(|a| !a.resolved && crate::server::alert_status_key(&a.alert_type) == "restricted")
-        .map(|a| a.worker_id)
-        .collect();
+    let mut paused_in_session: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut checkpoint_recheck_at: std::collections::HashMap<usize, Instant> = std::collections::HashMap::new();
     let probe_client = reqwest::Client::builder()
         .timeout(Duration::from_millis(600))
@@ -1359,10 +1355,9 @@ pub async fn run_batch_system(
                         crate::tui::batch_log(format!("[Batch #{bid}] Worker #{wid} terkena SUSPEND: {msg}"));
                     }
                     Ok((wid, Ok(LoopResult::InstagramActionRestricted(msg)))) => {
-                        paused_in_session.insert(wid);
                         checkpoint_recheck_at.remove(&wid);
                         auto_disabled_wids.push(wid);
-                        crate::tui::batch_log(format!("[Batch #{bid}] Worker #{wid} SLEEP (IG Limit / Try Again Later) hingga dinyalakan manual di localhost:8888: {msg}"));
+                        crate::tui::batch_log(format!("[Batch #{bid}] Worker #{wid} SLEEP (IG Limit 20x) — akan otomatis menyala lagi di batch berikutnya: {msg}"));
                     }
                     Ok((wid, Ok(LoopResult::InstagramLoginRequired(msg)))) => {
                         paused_in_session.insert(wid);
@@ -1388,7 +1383,6 @@ pub async fn run_batch_system(
                             checkpoint_recheck_at.remove(&wid);
                             auto_disabled_wids.push(wid);
                         } else if e_str.contains("INSTAGRAM_ACTION_RESTRICTED") {
-                            paused_in_session.insert(wid);
                             checkpoint_recheck_at.remove(&wid);
                             auto_disabled_wids.push(wid);
                         } else if e_str.contains("INSTAGRAM_CHECKPOINT") {

@@ -863,23 +863,22 @@ impl SocialAutomation {
 
                     if let Some(detail) = err_msg.strip_prefix("INSTAGRAM_ACTION_RESTRICTED:").map(|s| s.trim().to_string()) {
                         consecutive_action_restricted += 1;
-                        if consecutive_action_restricted >= 10 {
+                        if consecutive_action_restricted >= 20 {
                             let ig_label = if self.ig_username.is_empty() {
-                                "RESTRICTED".to_string()
+                                "SLEEP".to_string()
                             } else {
-                                format!("@{} (RESTRICTED)", self.ig_username)
+                                format!("@{} (SLEEP)", self.ig_username)
                             };
                             crate::tui::update_worker(
                                 wid,
                                 Some((completed, target_total)),
-                                Some("RESTRICTED"),
+                                Some("SLEEP"),
                                 Some(&ig_label),
-                                Some("SLEEP: IG Limit 10x berturut-turut"),
+                                Some("SLEEP: IG Limit 20x — nyala lagi batch berikutnya"),
                             );
-                            crate::tui::worker_log(wid, format!("SLEEP: Warning 'We limit how often' muncul 10x berturut-turut! ({detail}) — nyalakan manual di localhost:8888 setelah pulih"));
+                            crate::tui::worker_log(wid, format!("SLEEP: Warning 'We limit how often' muncul 20x berturut-turut! ({detail}) — worker tidur hingga batch berikutnya"));
                             let total_secs = session_start.elapsed().as_secs();
                             let _ = self.logger.write_summary(completed, errors, total_secs);
-                            crate::server::record_verification_alert(wid, &self.ig_username, "Instagram Try Again Later", &detail).await;
                             return Ok(LoopResult::InstagramActionRestricted(detail));
                         }
 
@@ -888,9 +887,9 @@ impl SocialAutomation {
                             Some((completed, target_total)),
                             Some("RETRY"),
                             None,
-                            Some(&format!("IG Limit ({consecutive_action_restricted}/10)")),
+                            Some(&format!("IG Limit ({consecutive_action_restricted}/20)")),
                         );
-                        crate::tui::worker_log(wid, format!("Warning IG limit ({consecutive_action_restricted}/10 berturut-turut): {detail} — reload PR.Social & lanjut..."));
+                        crate::tui::worker_log(wid, format!("Warning IG limit ({consecutive_action_restricted}/20 berturut-turut): {detail} — reload PR.Social & lanjut..."));
                         let _ = self.focus_tab(ActiveTab::PrSocial).await;
                         let _ = self.pr_browser.navigate("https://www.pr.social/tasks").await;
                         self.ensure_background_zorder();
@@ -2852,10 +2851,10 @@ mod tests {
     }
 
     #[test]
-    fn action_restricted_triggers_permanent_stop_alert() {
+    fn action_restricted_triggers_batch_sleep_after_twenty() {
         let src = include_str!("social_task.rs");
         assert!(src.contains("INSTAGRAM_ACTION_RESTRICTED:"));
-        assert!(src.contains("Instagram Try Again Later"));
+        assert!(src.contains("consecutive_action_restricted >= 20"));
         assert!(src.contains("LoopResult::InstagramActionRestricted"));
     }
 
