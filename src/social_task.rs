@@ -32,7 +32,6 @@ pub enum IgPageState {
 #[derive(Debug, Clone)]
 enum FollowOutcome {
     Followed,
-    ActionRestricted,
     TargetUnavailable,
     FollowButtonNotFound,
 }
@@ -67,6 +66,7 @@ pub enum LoopResult {
     AccountNotFound(String),
     InstagramCheckpoint(String),
     InstagramSuspended(String),
+    InstagramActionRestricted(String),
     InstagramLoginRequired(String),
     NotLoggedIn(String),
 }
@@ -859,6 +859,26 @@ impl SocialAutomation {
                         return Ok(LoopResult::InstagramCheckpoint(detail));
                     }
 
+                    if let Some(detail) = err_msg.strip_prefix("INSTAGRAM_ACTION_RESTRICTED:").map(|s| s.trim().to_string()) {
+                        let ig_label = if self.ig_username.is_empty() {
+                            "RESTRICTED".to_string()
+                        } else {
+                            format!("@{} (RESTRICTED)", self.ig_username)
+                        };
+                        crate::tui::update_worker(
+                            wid,
+                            Some((completed, target_total)),
+                            Some("RESTRICTED"),
+                            Some(&ig_label),
+                            Some("SLEEP: IG Try Again Later / Limit"),
+                        );
+                        crate::tui::worker_log(wid, format!("SLEEP: Follow IG gagal & muncul warning Try Again Later / Limit! ({detail}) — nyalakan manual di localhost:8888 setelah pulih"));
+                        let total_secs = session_start.elapsed().as_secs();
+                        let _ = self.logger.write_summary(completed, errors, total_secs);
+                        crate::server::record_verification_alert(wid, &self.ig_username, "Instagram Try Again Later", &detail).await;
+                        return Ok(LoopResult::InstagramActionRestricted(detail));
+                    }
+
                     if let Some(detail) = err_msg.strip_prefix("INSTAGRAM_LOGIN_REQUIRED:").map(|s| s.trim().to_string()) {
                         let ig_label = if self.ig_username.is_empty() {
                             "LOGIN".to_string()
@@ -882,6 +902,7 @@ impl SocialAutomation {
                     if !err_msg.contains("FOLLOW_BUTTON_NOT_FOUND")
                         && !err_msg.contains("PR_CHECK_STUCK")
                         && !err_msg.contains("UNFINISHED_TASK_STUCK")
+                        && !err_msg.contains("INSTAGRAM_ACTION_RESTRICTED")
                     {
                         match self.inspect_instagram_state().await {
                             Ok(IgPageState::Suspended(detail)) => {
@@ -1137,9 +1158,8 @@ impl SocialAutomation {
             IgPageState::Checkpoint(detail) => anyhow::bail!("INSTAGRAM_CHECKPOINT: {detail}"),
             IgPageState::LoginRequired(detail) => anyhow::bail!("INSTAGRAM_LOGIN_REQUIRED: {detail}"),
             IgPageState::ActionRestricted(detail) => {
-                crate::tui::worker_log(wid, format!("Peringatan IG saat buka profil ({detail}) — abaikan, lanjut Check my follow"));
+                crate::tui::worker_log(wid, format!("Dialog IG terlihat sebelum follow ({detail}) — tutup lalu coba follow"));
                 let _ = self.dismiss_ig_restriction_dialog().await;
-                return self.finish_pr_task_with_check(&target_url, &format!("IG restricted ({detail})")).await;
             }
             IgPageState::Healthy | IgPageState::Loading => {}
         }
@@ -1162,8 +1182,7 @@ impl SocialAutomation {
 
         let check_jitter_ms = match follow_outcome {
             FollowOutcome::Followed => rand::rng().random_range(1500..=2500_u64),
-            FollowOutcome::ActionRestricted
-            | FollowOutcome::TargetUnavailable
+            FollowOutcome::TargetUnavailable
             | FollowOutcome::FollowButtonNotFound => {
                 if self.fast_mode { 350 } else { 800 }
             }
@@ -1173,7 +1192,6 @@ impl SocialAutomation {
 
         let reason = match follow_outcome {
             FollowOutcome::Followed => "Follow selesai",
-            FollowOutcome::ActionRestricted => "IG restricted saat follow",
             FollowOutcome::TargetUnavailable => "Target IG tidak tersedia",
             FollowOutcome::FollowButtonNotFound => "Tombol Follow tidak ditemukan / akun restricted",
         };
@@ -1482,18 +1500,18 @@ impl SocialAutomation {
         Ok(res.as_bool().unwrap_or(false))
     }
 
-    async fn handle_post_follow_state(&self) -> Result<Option<FollowOutcome>> {
+    async fn handle_post_follow_state(&self) -> Result<()> {
         let wid = self.worker_id;
         match self.inspect_instagram_state().await? {
             IgPageState::Suspended(detail) => anyhow::bail!("INSTAGRAM_SUSPENDED: {detail}"),
             IgPageState::Checkpoint(detail) => anyhow::bail!("INSTAGRAM_CHECKPOINT: {detail}"),
             IgPageState::LoginRequired(detail) => anyhow::bail!("INSTAGRAM_LOGIN_REQUIRED: {detail}"),
             IgPageState::ActionRestricted(detail) => {
-                crate::tui::worker_log(wid, format!("Peringatan IG saat follow ({detail}) — abaikan (bukan checkpoint), lanjut Check my follow"));
+                crate::tui::worker_log(wid, format!("Follow gagal dengan warning Try Again Later / Action Restricted ({detail})"));
                 let _ = self.dismiss_ig_restriction_dialog().await;
-                Ok(Some(FollowOutcome::ActionRestricted))
+                anyhow::bail!("INSTAGRAM_ACTION_RESTRICTED: {detail}");
             }
-            IgPageState::Healthy | IgPageState::Loading => Ok(None),
+            IgPageState::Healthy | IgPageState::Loading => Ok(()),
         }
     }
 
@@ -1597,9 +1615,7 @@ impl SocialAutomation {
                             crate::tui::worker_log(wid, "Follow terverifikasi ('Following')");
                             return Ok(FollowOutcome::Followed);
                         } else {
-                            if let Some(outcome) = self.handle_post_follow_state().await? {
-                                return Ok(outcome);
-                            }
+                            self.handle_post_follow_state().await?;
                             let _ = self.ig_browser.evaluate(r#"
                                 (() => {
                                     const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
@@ -1611,10 +1627,16 @@ impl SocialAutomation {
                                 })()
                             "#).await;
                             crate::tui::worker_log(wid, "Klik ulang cadangan tombol Follow...");
-                            tokio::time::sleep(Duration::from_millis(500)).await;
-                            if let Some(outcome) = self.handle_post_follow_state().await? {
-                                return Ok(outcome);
+                            tokio::time::sleep(Duration::from_millis(600)).await;
+                            let recheck = self.ig_browser.evaluate(verify_script).await
+                                .ok()
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            if recheck {
+                                crate::tui::worker_log(wid, "Follow terverifikasi setelah klik ulang ('Following')");
+                                return Ok(FollowOutcome::Followed);
                             }
+                            self.handle_post_follow_state().await?;
                             return Ok(FollowOutcome::Followed);
                         }
                     }
@@ -1622,9 +1644,7 @@ impl SocialAutomation {
                     return Ok(FollowOutcome::Followed);
                 }
                 _ => {
-                    if let Some(outcome) = self.handle_post_follow_state().await? {
-                        return Ok(outcome);
-                    }
+                    self.handle_post_follow_state().await?;
                     if self.is_ig_target_unavailable().await.unwrap_or(false) {
                         return Ok(FollowOutcome::TargetUnavailable);
                     }
@@ -2141,6 +2161,11 @@ pub async fn run_multi_workers(
                                 crate::batch_orchestrator::close_chrome_at_port(port_parsed as u16).await;
                                 break;
                             }
+                            Ok(LoopResult::InstagramActionRestricted(msg)) => {
+                                crate::tui::worker_log(worker_id, format!("Worker SLEEP (Try Again Later / IG Limit): {msg}. Menutup browser..."));
+                                crate::batch_orchestrator::close_chrome_at_port(port_parsed as u16).await;
+                                break;
+                            }
                             Ok(LoopResult::InstagramLoginRequired(msg)) => {
                                 crate::tui::worker_log(worker_id, format!("Berhenti (Perlu Login IG): {msg}. Menutup browser..."));
                                 crate::batch_orchestrator::close_chrome_at_port(port_parsed as u16).await;
@@ -2393,6 +2418,26 @@ pub const IG_HEALTH_CHECK_JS: &str = r#"
         if (matchesHumanCheckpoint(t)) return { state: 'checkpoint', detail: t.slice(0, 160) };
         if (matchesSuspended(t)) return { state: 'suspended', detail: t.slice(0, 160) };
         if (matchesSoftRestriction(t)) return { state: 'action_restricted', detail: t.slice(0, 160) };
+    }
+
+    const restrictionToastNodes = Array.from(document.querySelectorAll(
+        '[role="status"], [aria-live="polite"], [aria-live="assertive"]'
+    ));
+    for (const el of restrictionToastNodes) {
+        if (!isVisible(el)) continue;
+        const t = (el.innerText || '').toLowerCase().replace(/\s+/g, ' ').trim();
+        if (!t) continue;
+        if (matchesSoftRestriction(t)) return { state: 'action_restricted', detail: t.slice(0, 160) };
+    }
+
+    if (
+        bodyText.includes('we limit how often you can do certain things') ||
+        bodyText.includes('we restrict certain activity') ||
+        bodyText.includes('let us know if you think we made a mistake') ||
+        bodyText.includes('kami membatasi seberapa sering') ||
+        bodyText.includes('kami membatasi aktivitas')
+    ) {
+        return { state: 'action_restricted', detail: bodyText.slice(0, 160) };
     }
 
     // 5. Inspect visible main headings for full-page checkpoint/suspend notices
@@ -2785,8 +2830,18 @@ mod tests {
     #[test]
     fn health_js_covers_try_again_later_restriction_dialog() {
         assert!(IG_HEALTH_CHECK_JS.contains("._a9-v"));
+        assert!(IG_HEALTH_CHECK_JS.contains("try again later"));
         assert!(IG_HEALTH_CHECK_JS.contains("we restrict certain activity"));
         assert!(IG_HEALTH_CHECK_JS.contains("action_restricted"));
+        assert!(IG_HEALTH_CHECK_JS.contains("restrictionToastNodes"));
+    }
+
+    #[test]
+    fn action_restricted_triggers_permanent_stop_alert() {
+        let src = include_str!("social_task.rs");
+        assert!(src.contains("INSTAGRAM_ACTION_RESTRICTED:"));
+        assert!(src.contains("Instagram Try Again Later"));
+        assert!(src.contains("LoopResult::InstagramActionRestricted"));
     }
 
     #[test]

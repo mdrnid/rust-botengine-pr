@@ -563,6 +563,8 @@ pub fn alert_status_key(alert_type: &str) -> &'static str {
     let lower = alert_type.to_ascii_lowercase();
     if lower.contains("suspend") || lower.contains("disabled") {
         "suspended"
+    } else if lower.contains("try again later") || lower.contains("restrict") {
+        "restricted"
     } else if lower.contains("login") {
         "login_required"
     } else if lower.contains("not found") {
@@ -634,7 +636,10 @@ pub async fn probe_ig_tab_state_from_targets(
 
 fn is_ig_resolvable_alert(alert_type: &str) -> bool {
     let lower = alert_type.to_ascii_lowercase();
-    !lower.contains("pr.social") && !lower.contains("not found")
+    !lower.contains("pr.social")
+        && !lower.contains("not found")
+        && !lower.contains("try again later")
+        && !lower.contains("restrict")
 }
 
 async fn reconcile_worker_targets(
@@ -1025,6 +1030,7 @@ async fn handle_connection(mut stream: TcpStream, port: u16) -> Result<()> {
             let wid = parse_query_param(query, "worker_id").and_then(|v| v.parse::<usize>().ok());
             if let Some(w) = wid {
                 clear_alert(w).await;
+                crate::tui::update_worker(w, None, Some("IDLE"), None, Some("Diaktifkan manual di web monitor"));
                 let replacements = load_replacements().await;
                 let b_id = batch_id_for_worker(w, &replacements);
                 request_batch_cooldown_reset(b_id);
@@ -1479,10 +1485,12 @@ fn get_dashboard_html() -> &'static str {
                 data.active_alerts.forEach(a => {
                     const t = (a.alert_type || '').toLowerCase();
                     const isSusp = t.includes('suspend') || t.includes('disabled');
+                    const isRestricted = t.includes('try again later') || t.includes('restrict');
                     const isLogin = t.includes('login');
                     const boxClass = isSusp ? 'alert-box' : (isLogin ? 'alert-box is-login' : 'alert-box is-checkpoint');
-                    const icon = isSusp ? '⛔' : (isLogin ? '🔑' : '🛡️');
-                    const label = isSusp ? 'AKUN SUSPEND' : (isLogin ? 'PERLU LOGIN' : 'VERIFIKASI HUMAN');
+                    const icon = isSusp ? '⛔' : (isRestricted ? '😴' : (isLogin ? '🔑' : '🛡️'));
+                    const label = isSusp ? 'AKUN SUSPEND' : (isRestricted ? 'SLEEP (IG LIMIT)' : (isLogin ? 'PERLU LOGIN' : 'VERIFIKASI HUMAN'));
+                    const resolveLabel = isRestricted ? 'Nyalakan Worker Kembali' : 'Tandai Selesai / Hapus Alert';
                     html += `
                     <div class="${boxClass}">
                         <div class="alert-header">
@@ -1502,7 +1510,7 @@ fn get_dashboard_html() -> &'static str {
                             <button type="button" class="btn" onclick="launchBrowser(${a.worker_id})">Buka Chrome di Laptop</button>
                             <button type="button" class="btn btn-outline" onclick="openSwapDialog(${a.worker_id}, ${a.batch_id})">Ganti Worker</button>
                             <button type="button" class="btn btn-danger" onclick="disableWorker(${a.worker_id})">Matikan Worker</button>
-                            <button type="button" class="btn btn-outline" onclick="clearAlert(${a.worker_id})">Tandai Selesai / Hapus Alert</button>
+                            <button type="button" class="btn btn-outline" onclick="clearAlert(${a.worker_id})">${resolveLabel}</button>
                         </div>
                     </div>`;
                 });
@@ -1523,6 +1531,7 @@ fn get_dashboard_html() -> &'static str {
                 grid.innerHTML = data.workers.map(w => {
                     const isDisabled = !!w.disabled || w.status === 'disabled';
                     const isSusp = !isDisabled && w.status === 'suspended';
+                    const isRestricted = !isDisabled && w.status === 'restricted';
                     const isCheckpoint = !isDisabled && w.status === 'checkpoint';
                     const isLogin = !isDisabled && w.status === 'login_required';
                     const isNotFound = !isDisabled && w.status === 'not_found';
@@ -1536,6 +1545,10 @@ fn get_dashboard_html() -> &'static str {
                     } else if (isSusp) {
                         badgeClass = 'badge-suspended';
                         badgeText = 'SUSPENDED';
+                        cardClass = 'w-card is-suspended';
+                    } else if (isRestricted) {
+                        badgeClass = 'badge-suspended';
+                        badgeText = 'SLEEP (LIMIT)';
                         cardClass = 'w-card is-suspended';
                     } else if (isCheckpoint) {
                         badgeClass = 'badge-checkpoint';
@@ -1552,13 +1565,17 @@ fn get_dashboard_html() -> &'static str {
                     }
                     const replacedNote = w.replaced_from
                         ? `<div class="w-replaced">Menggantikan Worker #${w.replaced_from}</div>`
-                        : (isDisabled ? `<div class="w-replaced">Worker dimatikan (dilewati saat giliran Batch #${w.batch_id})</div>` : '');
+                        : (isDisabled
+                            ? `<div class="w-replaced">Worker dimatikan (dilewati saat giliran Batch #${w.batch_id})</div>`
+                            : (isRestricted ? `<div class="w-replaced">Worker SLEEP (IG limit / Try Again Later) — cek manual lalu nyalakan</div>` : ''));
                     const restoreBtn = w.replaced_from
                         ? `<button type="button" class="btn-link" onclick="replaceWorker(${w.id}, ${w.replaced_from})">Kembalikan #${w.replaced_from}</button>`
                         : '';
                     const powerBtn = isDisabled
                         ? `<button type="button" class="btn-link" onclick="replaceWorker(${w.id}, ${w.id})">Aktifkan</button>`
-                        : `<button type="button" class="btn-link" style="color:#fca5a5; border-color:#ef4444;" onclick="disableWorker(${w.id})">Matikan</button>`;
+                        : (isRestricted
+                            ? `<button type="button" class="btn-link" style="color:#6ee7b7; border-color:#10b981;" onclick="clearAlert(${w.id})">Nyalakan</button>`
+                            : `<button type="button" class="btn-link" style="color:#fca5a5; border-color:#ef4444;" onclick="disableWorker(${w.id})">Matikan</button>`);
 
                     return `
                     <div class="${cardClass}" style="${isDisabled ? 'opacity:0.78;' : ''}">
@@ -1735,6 +1752,7 @@ mod tests {
         assert_eq!(alert_status_key("Instagram Checkpoint"), "checkpoint");
         assert_eq!(alert_status_key("Instagram Suspended"), "suspended");
         assert_eq!(alert_status_key("Account Disabled"), "suspended");
+        assert_eq!(alert_status_key("Instagram Try Again Later"), "restricted");
         assert_eq!(alert_status_key("Login Required"), "login_required");
         assert_eq!(alert_status_key("Account Not Found"), "not_found");
     }
@@ -1772,6 +1790,7 @@ mod tests {
         assert!(is_ig_resolvable_alert("Instagram Checkpoint"));
         assert!(is_ig_resolvable_alert("Instagram Suspended"));
         assert!(is_ig_resolvable_alert("Login Required"));
+        assert!(!is_ig_resolvable_alert("Instagram Try Again Later"));
         assert!(!is_ig_resolvable_alert("PR.Social Login Required"));
         assert!(!is_ig_resolvable_alert("Account Not Found"));
     }

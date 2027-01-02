@@ -149,7 +149,7 @@ pub fn sync_rows(rows: Vec<WorkerRow>) {
     let mut next_map = BTreeMap::new();
     for mut r in rows {
         if let Some(prev) = s.rows.get(&r.worker_id) {
-            let is_alert_status = matches!(r.status.as_str(), "CHECKPOINT" | "SUSPENDED" | "LOGIN" | "NOT FOUND");
+            let is_alert_status = matches!(r.status.as_str(), "CHECKPOINT" | "SUSPENDED" | "RESTRICTED" | "LOGIN" | "NOT FOUND");
             if !is_alert_status && r.ig_status == "-" {
                 r.ig_status = prev.ig_status.clone();
             }
@@ -287,7 +287,7 @@ pub fn render_now() {
 
     let alert_items: Vec<String> = rows
         .iter()
-        .filter(|r| matches!(r.status.as_str(), "CHECKPOINT" | "SUSPENDED" | "LOGIN" | "NOT FOUND"))
+        .filter(|r| matches!(r.status.as_str(), "CHECKPOINT" | "SUSPENDED" | "RESTRICTED" | "LOGIN" | "NOT FOUND"))
         .map(|r| format!("W#{} ({} - {})", r.worker_id, r.ig_status, r.status))
         .collect();
     let alert_line = if alert_items.is_empty() {

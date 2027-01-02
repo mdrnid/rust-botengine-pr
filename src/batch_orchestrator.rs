@@ -871,6 +871,7 @@ pub async fn close_chrome_at_port(port: u16) {
 fn alert_status_label(alert_type: &str) -> &'static str {
     match crate::server::alert_status_key(alert_type) {
         "suspended" => "SUSPENDED",
+        "restricted" => "RESTRICTED",
         "login_required" => "LOGIN",
         "not_found" => "NOT FOUND",
         _ => "CHECKPOINT",
@@ -1043,7 +1044,11 @@ pub async fn run_batch_system(
     };
 
     let mut current_cycle = 1;
-    let mut paused_in_session: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut paused_in_session: std::collections::HashSet<usize> = initial_alerts
+        .iter()
+        .filter(|a| !a.resolved && crate::server::alert_status_key(&a.alert_type) == "restricted")
+        .map(|a| a.worker_id)
+        .collect();
     let mut checkpoint_recheck_at: std::collections::HashMap<usize, Instant> = std::collections::HashMap::new();
     let probe_client = reqwest::Client::builder()
         .timeout(Duration::from_millis(600))
@@ -1353,6 +1358,12 @@ pub async fn run_batch_system(
                         auto_disabled_wids.push(wid);
                         crate::tui::batch_log(format!("[Batch #{bid}] Worker #{wid} terkena SUSPEND: {msg}"));
                     }
+                    Ok((wid, Ok(LoopResult::InstagramActionRestricted(msg)))) => {
+                        paused_in_session.insert(wid);
+                        checkpoint_recheck_at.remove(&wid);
+                        auto_disabled_wids.push(wid);
+                        crate::tui::batch_log(format!("[Batch #{bid}] Worker #{wid} SLEEP (IG Limit / Try Again Later) hingga dinyalakan manual di localhost:8888: {msg}"));
+                    }
                     Ok((wid, Ok(LoopResult::InstagramLoginRequired(msg)))) => {
                         paused_in_session.insert(wid);
                         checkpoint_recheck_at.insert(wid, Instant::now() + Duration::from_secs(180));
@@ -1373,6 +1384,10 @@ pub async fn run_batch_system(
                             auto_disabled_wids.push(wid);
                         } else if e_str.contains("INSTAGRAM_SUSPENDED") {
                             suspended_count += 1;
+                            paused_in_session.insert(wid);
+                            checkpoint_recheck_at.remove(&wid);
+                            auto_disabled_wids.push(wid);
+                        } else if e_str.contains("INSTAGRAM_ACTION_RESTRICTED") {
                             paused_in_session.insert(wid);
                             checkpoint_recheck_at.remove(&wid);
                             auto_disabled_wids.push(wid);

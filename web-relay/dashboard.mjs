@@ -53,7 +53,7 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
     .worker-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-weight: 700; }
     .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #1f2937; text-transform: uppercase; }
     .badge.online { color: var(--green); }
-    .badge.checkpoint, .badge.suspended, .badge.login_required, .badge.not_found { color: var(--red); }
+    .badge.checkpoint, .badge.suspended, .badge.restricted, .badge.login_required, .badge.not_found { color: var(--red); }
     .badge.safety_break { color: var(--yellow); }
     .meta { color: var(--muted); font-size: 12px; word-break: break-word; }
     .logs { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); max-height: 220px; overflow-y: auto; }

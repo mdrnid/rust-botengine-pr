@@ -1,6 +1,7 @@
 const KIND_LABELS = {
   checkpoint: "Checkpoint",
   suspended: "Suspended",
+  restricted: "Try Again Later",
   login_required: "Login Required",
   not_found: "Not Found",
 };
@@ -9,6 +10,9 @@ export function classifyAlertKind(alertType) {
   const lower = String(alertType || "").toLowerCase();
   if (lower.includes("suspend") || lower.includes("disabled")) {
     return "suspended";
+  }
+  if (lower.includes("try again later") || lower.includes("restrict")) {
+    return "restricted";
   }
   if (lower.includes("login")) {
     return "login_required";
