@@ -1,0 +1,54 @@
+{
+  "gmails": [
+    {
+      "email": "muhdaryadnan74@gmail.com",
+      "app_password": "kfom bvfe rcrz rmfu"
+    }
+  ],
+  "base_password": "Aryafahar499",
+  "password_number_start": 1,
+  "username_prefix": "hunk_res",
+  "username_number_start": 2,
+  "username_number_pad": 2,
+  "alias_prefix": "ig",
+  "alias_mode": "plus",
+  "alias_domains": [
+    "mdrnid.my.id"
+  ],
+  "alias_base_names": [
+    "hunkres",
+    "hunkgans",
+    "hunkarya",
+    "hunkwulan",
+    "hunkfajar"
+  ],
+  "alias_name_every": 5,
+  "alias_number_pad": 2,
+  "accounts_per_gmail": 1,
+  "max_accounts": 50,
+  "max_consecutive_failures": 3,
+  "timezones": [
+    "Asia/Jakarta",
+    "Asia/Makassar",
+    "Asia/Jayapura"
+  ],
+  "locale": "en-US",
+  "proxies": [],
+  "delay_min_secs": 25,
+  "delay_max_secs": 60,
+  "otp_timeout_secs": 180,
+  "local_sheet": {
+    "enabled": true,
+    "path": "data/Instagram_Auto.xlsx",
+    "sheet_name": "Instagram Auto"
+  },
+  "simplelogin_api_key": "phbhvtmzqyjkogsnixbxptrqvdrzvwebnzoroanzdaybznkvoiioladlyjhn",
+  "username_base_names": [
+    "hunk_res",
+    "hunk_gans",
+    "hunk_arya",
+    "hunk_wulan",
+    "hunk_fajar"
+  ],
+  "username_name_every": 5
+}

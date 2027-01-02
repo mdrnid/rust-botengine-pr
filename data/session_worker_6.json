@@ -1,0 +1,30 @@
+{
+  "worker_id": 6,
+  "cookies": [
+    {
+      "name": "kd",
+      "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ0Ijoia2QiLCJpZHMiOlszNDIxMDBdLCJpYXQiOjE3OTU0MDU5MTEsImV4cCI6MTgyOTk2NTkxMX0.ns6w5VNhf9yLXvDh4n6WJXHQ0IpqBofdXdGJcBGwWcY",
+      "domain": "www.pr.social",
+      "path": "/api",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "Strict",
+      "expires": 1829965912.705744
+    },
+    {
+      "name": "token",
+      "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6MzQyMTAwLCJyb2xlIjoidXNlciIsInR2IjoxLCJpYXQiOjE3OTg1Nzk2NzAsImV4cCI6MTc5OTE4NDQ3MH0.jVjbkdnatRj8LJoYIcToar4qsq8DMZhB-JHp34BYry4",
+      "domain": "www.pr.social",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "Strict",
+      "expires": 1799184471.767805
+    }
+  ],
+  "pr_local_storage": {
+    "userMode": "worker",
+    "pr-social-lang": "en",
+    "pr-user-cache-v1": "{\"id\":342100,\"email\":\"holden.hughes.8@silent-meadow.org\",\"username\":\"arya10\",\"balance\":0.5298,\"role\":\"user\",\"ref_code\":\"88fd07f9\",\"status\":\"suspicious\",\"admin_sections\":null,\"cabinet\":[\"dashboard\",\"tasks\",\"premium\",\"my-tasks\",\"wallet\",\"leaderboard\",\"tools\",\"referrals\",\"profile\",\"support\",\"orders\",\"create-order\"],\"cabinet_back\":false}"
+  }
+}

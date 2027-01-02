@@ -1,0 +1,30 @@
+{
+  "worker_id": 5,
+  "cookies": [
+    {
+      "name": "kd",
+      "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ0Ijoia2QiLCJpZHMiOls1OTA1MjBdLCJpYXQiOjE3OTY4Mjg0MjYsImV4cCI6MTgzMTM4ODQyNn0.e8JGhREmFNX2HlGr9zKTEkuzDzHzYCHbz4xwf6PxiII",
+      "domain": "www.pr.social",
+      "path": "/api",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "Strict",
+      "expires": 1831388427.846051
+    },
+    {
+      "name": "token",
+      "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6NTkwNTIwLCJyb2xlIjoidXNlciIsInR2IjoxLCJpYXQiOjE3OTg1Nzk2MjksImV4cCI6MTc5OTE4NDQyOX0.GsaH0g7ufcol_MnN3BRC6n3J6aptd9-_JZUFaKuTdRg",
+      "domain": "www.pr.social",
+      "path": "/",
+      "secure": true,
+      "httpOnly": true,
+      "sameSite": "Strict",
+      "expires": 1799184430.54855
+    }
+  ],
+  "pr_local_storage": {
+    "userMode": "worker",
+    "pr-social-lang": "en",
+    "pr-user-cache-v1": "{\"id\":590520,\"email\":\"lontedestroyer69+pepek@gmail.com\",\"username\":\"akun_hunk5\",\"balance\":0.9552,\"role\":\"user\",\"ref_code\":\"708d3413\",\"status\":\"active\",\"admin_sections\":null,\"cabinet\":[\"dashboard\",\"tasks\",\"premium\",\"my-tasks\",\"wallet\",\"leaderboard\",\"tools\",\"referrals\",\"profile\",\"support\",\"orders\",\"create-order\"],\"cabinet_back\":false}"
+  }
+}

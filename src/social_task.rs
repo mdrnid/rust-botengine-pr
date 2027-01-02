@@ -1522,12 +1522,13 @@ impl SocialAutomation {
         (() => {
             const candidates = Array.from(document.querySelectorAll('button, [role="button"], div[role="button"], a[role="button"]'));
 
-            // 1. Cek apakah sudah di-follow
+            // 1. Cek apakah sudah di-follow (termasuk 'Requested' untuk akun private)
             const alreadyFollowed = candidates.find(el => {
                 const text = (el.innerText || el.textContent || '').trim().toLowerCase();
                 return text === 'following' || text === 'requested' || 
                        text === 'mengikuti' || text === 'diminta' ||
-                       text.includes('following') || text.includes('mengikuti');
+                       text.includes('following') || text.includes('mengikuti') ||
+                       text.includes('requested') || text.includes('diminta');
             });
             if (alreadyFollowed) {
                 return { action: "already_followed", text: alreadyFollowed.innerText.trim() };
@@ -1600,47 +1601,53 @@ impl SocialAutomation {
                         crate::tui::worker_log(wid, format!("Tombol '{btn_text}' diklik (fallback JS)"));
                     }
 
-                    tokio::time::sleep(Duration::from_millis(if self.fast_mode { 600 } else { 1200 })).await;
                     let verify_script = r#"
                     (() => {
                         const btns = Array.from(document.querySelectorAll('button, [role="button"], div[role="button"]'));
-                        return btns.some(el => {
+                        const match = btns.find(el => {
                             const t = (el.innerText || el.textContent || '').trim().toLowerCase();
                             return t === 'following' || t === 'requested' || t === 'mengikuti' || t === 'diminta';
                         });
+                        return match ? (match.innerText || match.textContent || '').trim() : null;
                     })()
                     "#;
-                    if let Ok(verified) = self.ig_browser.evaluate(verify_script).await {
-                        if verified.as_bool() == Some(true) {
-                            crate::tui::worker_log(wid, "Follow terverifikasi ('Following')");
-                            return Ok(FollowOutcome::Followed);
-                        } else {
-                            self.handle_post_follow_state().await?;
-                            let _ = self.ig_browser.evaluate(r#"
-                                (() => {
-                                    const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
-                                    const b = btns.find(el => {
-                                        const t = (el.innerText || el.textContent || '').trim().toLowerCase();
-                                        return t === 'follow' || t === 'follow back' || t === 'ikuti' || t === 'ikuti balik';
-                                    });
-                                    if (b) b.click();
-                                })()
-                            "#).await;
-                            crate::tui::worker_log(wid, "Klik ulang cadangan tombol Follow...");
-                            tokio::time::sleep(Duration::from_millis(600)).await;
-                            let recheck = self.ig_browser.evaluate(verify_script).await
-                                .ok()
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            if recheck {
-                                crate::tui::worker_log(wid, "Follow terverifikasi setelah klik ulang ('Following')");
-                                return Ok(FollowOutcome::Followed);
+                    let mut verified_state: Option<String> = None;
+                    let poll_delay = Duration::from_millis(if self.fast_mode { 350 } else { 450 });
+                    for _ in 0..5 {
+                        tokio::time::sleep(poll_delay).await;
+                        if let Ok(val) = self.ig_browser.evaluate(verify_script).await {
+                            if let Some(label) = val.as_str() {
+                                verified_state = Some(label.to_string());
+                                break;
                             }
-                            self.handle_post_follow_state().await?;
-                            return Ok(FollowOutcome::Followed);
                         }
                     }
 
+                    if let Some(label) = verified_state {
+                        crate::tui::worker_log(wid, format!("Follow terverifikasi ('{label}')"));
+                        return Ok(FollowOutcome::Followed);
+                    }
+
+                    self.handle_post_follow_state().await?;
+                    let _ = self.ig_browser.evaluate(r#"
+                        (() => {
+                            const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
+                            const b = btns.find(el => {
+                                const t = (el.innerText || el.textContent || '').trim().toLowerCase();
+                                return t === 'follow' || t === 'follow back' || t === 'ikuti' || t === 'ikuti balik';
+                            });
+                            if (b) b.click();
+                        })()
+                    "#).await;
+                    crate::tui::worker_log(wid, "Klik ulang cadangan tombol Follow...");
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    if let Ok(val) = self.ig_browser.evaluate(verify_script).await {
+                        if let Some(label) = val.as_str() {
+                            crate::tui::worker_log(wid, format!("Follow terverifikasi setelah klik ulang ('{label}')"));
+                            return Ok(FollowOutcome::Followed);
+                        }
+                    }
+                    self.handle_post_follow_state().await?;
                     return Ok(FollowOutcome::Followed);
                 }
                 _ => {
@@ -2401,10 +2408,7 @@ pub const IG_HEALTH_CHECK_JS: &str = r#"
         t.includes('kami membatasi seberapa sering') ||
         t.includes('let us know if you think we made a mistake') ||
         t.includes('automated behavior') ||
-        t.includes('perilaku otomatis') ||
-        t.includes('review followers') ||
-        t.includes('manually review') ||
-        t.includes('something went wrong')
+        t.includes('perilaku otomatis')
     );
 
     // 4. Inspect visible dialog / alert overlays FIRST (check human verification before suspended)
@@ -2433,7 +2437,6 @@ pub const IG_HEALTH_CHECK_JS: &str = r#"
     if (
         bodyText.includes('we limit how often you can do certain things') ||
         bodyText.includes('we restrict certain activity') ||
-        bodyText.includes('let us know if you think we made a mistake') ||
         bodyText.includes('kami membatasi seberapa sering') ||
         bodyText.includes('kami membatasi aktivitas')
     ) {
@@ -2832,8 +2835,11 @@ mod tests {
         assert!(IG_HEALTH_CHECK_JS.contains("._a9-v"));
         assert!(IG_HEALTH_CHECK_JS.contains("try again later"));
         assert!(IG_HEALTH_CHECK_JS.contains("we restrict certain activity"));
+        assert!(IG_HEALTH_CHECK_JS.contains("we limit how often"));
         assert!(IG_HEALTH_CHECK_JS.contains("action_restricted"));
         assert!(IG_HEALTH_CHECK_JS.contains("restrictionToastNodes"));
+        assert!(!IG_HEALTH_CHECK_JS.contains("something went wrong"));
+        assert!(!IG_HEALTH_CHECK_JS.contains("review followers"));
     }
 
     #[test]
